@@ -1,6 +1,10 @@
+import hmac
+import html
 import io
 import json
+import logging
 import re
+import time
 from datetime import datetime, timezone
 
 import altair as alt
@@ -10,37 +14,43 @@ import streamlit as st
 from google import genai
 from google.genai import types
 from jobspy import scrape_jobs
+from pydantic import BaseModel, ValidationError
 from supabase import Client, create_client
 from xhtml2pdf import pisa
 
-# DuckDuckGo fallback import handling
 try:
     from ddgs import DDGS
 except ImportError:
     from duckduckgo_search import DDGS
 
-# --- CONFIGURATION ---
-GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+st.set_page_config(
+    page_title="AI Resume Tailor & Job Tracker", page_icon="🎯", layout="wide"
+)
 
-# JSON mode requires the v1beta API version
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("resume_tailor")
+
+# ======================================================================
+# CONFIG
+# ======================================================================
+LOCAL_TZ = "America/New_York"
+STATUSES = ["Saved", "Tailored", "Applied", "Interviewing", "Offer", "Rejected"]
+APPLIED_STATUSES = ["Applied", "Interviewing", "Offer", "Rejected"]
+MAX_JD_CHARS = 12000
+
+GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+SUPABASE_URL = st.secrets.get("SUPABASE_URL", "")
+SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", "")
+APP_PASSWORD = st.secrets.get("APP_PASSWORD", "")  # optional: enables login gate
+
 client = genai.Client(
     api_key=GEMINI_API_KEY,
     http_options=types.HttpOptions(api_version="v1beta"),
 )
 
-LOCAL_TZ = "America/New_York"
-STATUSES = ["Tailored", "Applied", "Interviewing", "Offer", "Rejected"]
-# Anything past "Tailored" means you actually submitted it
-APPLIED_STATUSES = ["Applied", "Interviewing", "Offer", "Rejected"]
-
-# --- SUPABASE CONFIGURATION ---
-SUPABASE_URL = st.secrets.get("SUPABASE_URL", "")
-SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", "")
-
 
 @st.cache_resource
 def get_supabase_client() -> Client:
-    """Initializes and caches the Supabase client connection."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return None
     return create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -49,87 +59,135 @@ def get_supabase_client() -> Client:
 supabase_client = get_supabase_client()
 
 
-# --- SUPABASE DATABASE & STORAGE HELPERS ---
+# ======================================================================
+# AUTH GATE (set APP_PASSWORD in secrets to enable)
+# ======================================================================
+def require_login():
+    if not APP_PASSWORD or st.session_state.get("authed"):
+        return
+    st.title("🔐 Sign in")
+    pw = st.text_input("Password", type="password")
+    if pw:
+        if hmac.compare_digest(pw, APP_PASSWORD):
+            st.session_state.authed = True
+            st.rerun()
+        else:
+            st.error("Incorrect password.")
+    st.stop()
+
+
+require_login()
+
+
+# ======================================================================
+# SESSION STATE
+# ======================================================================
+for key, default in {
+    "selected_jd": "",
+    "selected_company": "",
+    "selected_title": "",
+    "selected_location": "",
+    "selected_job_url": "",
+    "master_text": "",
+    "master_name": "",
+    "tailor_out": None,
+}.items():
+    st.session_state.setdefault(key, default)
+
+
+# ======================================================================
+# SIDEBAR: PROFILE, MODEL, HEALTH
+# ======================================================================
+with st.sidebar:
+    st.title("⚙️ Settings")
+    st.subheader("Candidate Profile")
+    p_name = st.text_input("Full name", "Sri Charan Ravva")
+    p_email = st.text_input("Email", "Sricharan.ravva07@gmail.com")
+    p_phone = st.text_input("Phone", "616-439-0213")
+    p_loc = st.text_input("Location", "New York, USA")
+    p_link = st.text_input("LinkedIn", "www.linkedin.com/in/charanravva")
+    PROFILE = {
+        "name": p_name, "email": p_email, "phone": p_phone,
+        "location": p_loc, "linkedin": p_link,
+    }
+    st.subheader("AI Model")
+    MODEL = st.selectbox(
+        "Gemini model", ["gemini-2.5-flash", "gemini-2.5-pro"],
+        help="Flash is faster/cheaper. Pro is higher quality.",
+    )
+    st.subheader("System Status")
+    st.caption(f"{'🟢' if GEMINI_API_KEY else '🔴'} Gemini API key")
+    st.caption(f"{'🟢' if supabase_client else '🔴'} Supabase connection")
+    st.caption(f"{'🟢' if APP_PASSWORD else '🟡'} Login gate")
+
+
+# ======================================================================
+# SUPABASE HELPERS
+# ======================================================================
 @st.cache_data(ttl=60)
 def fetch_all_applications_supabase():
-    """Fetches all applications from Supabase in batches to bypass the 1,000-row limit."""
+    """Fetches all applications in pages to bypass the 1,000-row limit."""
     if not supabase_client:
         return pd.DataFrame()
-
-    all_rows = []
-    page_size = 1000
-    start = 0
-
+    rows, start, page = [], 0, 1000
     while True:
         res = (
             supabase_client.table("applications")
             .select("*")
             .order("created_at", desc=True)
-            .range(start, start + page_size - 1)
+            .range(start, start + page - 1)
             .execute()
         )
         batch = res.data or []
-        all_rows.extend(batch)
-        if len(batch) < page_size:
+        rows.extend(batch)
+        if len(batch) < page:
             break
-        start += page_size
+        start += page
+    return pd.DataFrame(rows) if rows else pd.DataFrame()
 
-    return pd.DataFrame(all_rows) if all_rows else pd.DataFrame()
+
+def make_job_id(company, title):
+    c = re.sub(r"_+", "_", re.sub(r"[^a-zA-Z0-9]", "_", (company or "company").strip().lower())).strip("_")
+    t = re.sub(r"_+", "_", re.sub(r"[^a-zA-Z0-9]", "_", (title or "role").strip().lower())).strip("_")
+    return f"{c}_{t}"
 
 
 def save_application_supabase(
-    job_id,
-    company,
-    title,
-    location,
-    job_url,
-    ats_score,
-    status,
-    notes,
-    pdf_bytes,
+    job_id, company, title, location, job_url, ats_score, status, notes,
+    pdf_bytes=None,
 ):
-    """Saves record + PDF. Re-tailoring an existing job no longer resets
-    its status/notes back to 'Tailored'."""
+    """Inserts a record (and PDF if given). Existing records keep their
+    status/notes/applied_at; only PDF, ATS score and URL are refreshed."""
     if not supabase_client:
         return False
 
-    pdf_filename = f"{job_id}.pdf"
+    pdf_filename = None
+    if pdf_bytes:
+        pdf_filename = f"{job_id}.pdf"
+        try:
+            supabase_client.storage.from_("resumes").upload(
+                path=pdf_filename,
+                file=pdf_bytes,
+                file_options={"content-type": "application/pdf", "upsert": "true"},
+            )
+        except Exception as e:
+            log.warning("PDF upload issue: %s", e)
+            st.warning(f"Note on PDF Storage upload: {e}")
 
-    # 1. Upload PDF binary to 'resumes' bucket
-    try:
-        supabase_client.storage.from_("resumes").upload(
-            path=pdf_filename,
-            file=pdf_bytes,
-            file_options={"content-type": "application/pdf", "upsert": "true"},
-        )
-    except Exception as e:
-        st.warning(f"Note on PDF Storage upload: {e}")
-
-    # 2. Insert new record, or refresh an existing one without touching status/notes
     existing = (
-        supabase_client.table("applications")
-        .select("job_id")
-        .eq("job_id", job_id)
-        .execute()
-        .data
+        supabase_client.table("applications").select("job_id")
+        .eq("job_id", job_id).execute().data
     )
-
     if existing:
-        supabase_client.table("applications").update({
-            "ats_score": str(ats_score),
-            "pdf_path": pdf_filename,
-            "job_url": job_url,
-        }).eq("job_id", job_id).execute()
+        upd = {"job_url": job_url}
+        if pdf_filename:
+            upd.update({"pdf_path": pdf_filename, "ats_score": str(ats_score)})
+        supabase_client.table("applications").update(upd).eq("job_id", job_id).execute()
     else:
         supabase_client.table("applications").insert({
-            "job_id": job_id,
-            "company": company,
-            "title": title,
-            "location": location,
-            "job_url": job_url,
-            "ats_score": str(ats_score),
-            "status": status,
-            "notes": notes,
+            "job_id": job_id, "company": company, "title": title,
+            "location": location, "job_url": job_url,
+            "ats_score": str(ats_score), "status": status, "notes": notes,
             "pdf_path": pdf_filename,
         }).execute()
 
@@ -137,8 +195,32 @@ def save_application_supabase(
     return True
 
 
+def update_application_status_supabase(job_id, status, notes=None):
+    """Stamps applied_at the first time a job leaves Saved/Tailored."""
+    if not supabase_client:
+        return
+    payload = {"status": status}
+    if notes is not None:
+        payload["notes"] = notes
+    try:
+        if status in ("Saved", "Tailored"):
+            payload["applied_at"] = None
+        else:
+            row = (
+                supabase_client.table("applications").select("applied_at")
+                .eq("job_id", job_id).execute().data
+            )
+            if row and not row[0].get("applied_at"):
+                payload["applied_at"] = datetime.now(timezone.utc).isoformat()
+        supabase_client.table("applications").update(payload).eq("job_id", job_id).execute()
+    except Exception as e:
+        log.warning("applied_at column missing? %s", e)
+        payload.pop("applied_at", None)
+        supabase_client.table("applications").update(payload).eq("job_id", job_id).execute()
+    fetch_all_applications_supabase.clear()
+
+
 def download_pdf_from_supabase(pdf_filename):
-    """Retrieves PDF binary from Supabase Storage."""
     if not supabase_client or not pdf_filename:
         return None
     try:
@@ -148,49 +230,10 @@ def download_pdf_from_supabase(pdf_filename):
         return None
 
 
-def update_application_status_supabase(job_id, status, notes=None):
-    """Updates status (and optionally notes). Stamps applied_at the first
-    time a job leaves 'Tailored'; clears it if moved back to 'Tailored'."""
-    if not supabase_client:
-        return
-
-    payload = {"status": status}
-    if notes is not None:
-        payload["notes"] = notes
-
-    try:
-        if status == "Tailored":
-            payload["applied_at"] = None
-        else:
-            row = (
-                supabase_client.table("applications")
-                .select("applied_at")
-                .eq("job_id", job_id)
-                .execute()
-                .data
-            )
-            if row and not row[0].get("applied_at"):
-                payload["applied_at"] = datetime.now(timezone.utc).isoformat()
-        supabase_client.table("applications").update(payload).eq(
-            "job_id", job_id
-        ).execute()
-    except Exception:
-        # applied_at column not created yet: fall back gracefully
-        payload.pop("applied_at", None)
-        supabase_client.table("applications").update(payload).eq(
-            "job_id", job_id
-        ).execute()
-
-    fetch_all_applications_supabase.clear()
-
-
 def delete_application_supabase(job_id, pdf_filename):
-    """Deletes an application record and its PDF from Supabase."""
     if not supabase_client:
         return
-    supabase_client.table("applications").delete().eq(
-        "job_id", job_id
-    ).execute()
+    supabase_client.table("applications").delete().eq("job_id", job_id).execute()
     if pdf_filename:
         try:
             supabase_client.storage.from_("resumes").remove([pdf_filename])
@@ -200,1098 +243,727 @@ def delete_application_supabase(job_id, pdf_filename):
 
 
 def prepare_dashboard_df(df):
-    """Adds timezone-aware + day-level columns used by the dashboard."""
     df = df.copy()
-    df["created_at"] = pd.to_datetime(
-        df["created_at"], utc=True, errors="coerce"
-    ).dt.tz_convert(LOCAL_TZ)
-
+    for col in ["job_url", "notes", "pdf_path", "location", "ats_score"]:
+        if col not in df.columns:
+            df[col] = ""
+        df[col] = df[col].fillna("")
+    df["created_at"] = pd.to_datetime(df["created_at"], utc=True, errors="coerce").dt.tz_convert(LOCAL_TZ)
     if "applied_at" not in df.columns:
         df["applied_at"] = pd.NaT
-    df["applied_at"] = pd.to_datetime(
-        df["applied_at"], utc=True, errors="coerce"
-    ).dt.tz_convert(LOCAL_TZ)
-
-    # Legacy rows (no applied_at yet): fall back to created_at
+    df["applied_at"] = pd.to_datetime(df["applied_at"], utc=True, errors="coerce").dt.tz_convert(LOCAL_TZ)
     legacy = df["status"].isin(APPLIED_STATUSES) & df["applied_at"].isna()
     df.loc[legacy, "applied_at"] = df.loc[legacy, "created_at"]
-
     df["created_day"] = df["created_at"].dt.normalize().dt.tz_localize(None)
     df["applied_day"] = df["applied_at"].dt.normalize().dt.tz_localize(None)
-    df["ats_num"] = pd.to_numeric(
-        df["ats_score"].astype(str).str.rstrip("%"), errors="coerce"
-    )
-    df["notes"] = df["notes"].fillna("") if "notes" in df.columns else ""
+    df["ats_num"] = pd.to_numeric(df["ats_score"].astype(str).str.rstrip("%"), errors="coerce")
     return df
 
 
-# --- SEARCH & DEDUPLICATION HELPERS ---
-def search_direct_ats(job_title, location="United States", max_results=20):
-    """Searches direct career portals (Greenhouse, Lever, Ashby, Workday) using DuckDuckGo."""
-    ats_query = f'("{job_title}") ("{location}") (site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com OR site:myworkdayjobs.com)'
+# ======================================================================
+# SEARCH HELPERS
+# ======================================================================
+def normalize_text(text):
+    return re.sub(r"[^a-zA-Z0-9]", "", text.lower()) if isinstance(text, str) else ""
 
+
+def search_direct_ats(job_title, location="United States", max_results=20):
+    q = (
+        f'("{job_title}") ("{location}") (site:boards.greenhouse.io OR site:jobs.lever.co'
+        " OR site:jobs.ashbyhq.com OR site:myworkdayjobs.com)"
+    )
+    platforms = {"greenhouse.io": "Greenhouse", "lever.co": "Lever",
+                 "ashbyhq.com": "Ashby", "myworkdayjobs.com": "Workday"}
     jobs = []
     try:
         with DDGS() as ddgs:
-            results = list(ddgs.text(ats_query, max_results=max_results))
-            for item in results:
+            for item in list(ddgs.text(q, max_results=max_results)):
                 url = item.get("href", "")
-                platform = "Career Portal"
-                if "greenhouse.io" in url:
-                    platform = "Greenhouse"
-                elif "lever.co" in url:
-                    platform = "Lever"
-                elif "ashbyhq.com" in url:
-                    platform = "Ashby"
-                elif "myworkdayjobs.com" in url:
-                    platform = "Workday"
-
+                title = item.get("title", "")
                 jobs.append({
-                    "site": platform,
-                    "title": item.get("title", "").split(" - ")[0],
-                    "company": (
-                        item.get("title", "").split(" - ")[-1]
-                        if " - " in item.get("title", "")
-                        else "Direct Employer"
-                    ),
-                    "location": location,
-                    "job_url": url,
-                    "description": item.get("body", ""),
-                    "date_posted": "Recent",
+                    "site": next((v for k, v in platforms.items() if k in url), "Career Portal"),
+                    "title": title.split(" - ")[0],
+                    "company": title.split(" - ")[-1] if " - " in title else "Direct Employer",
+                    "location": location, "job_url": url,
+                    "description": item.get("body", ""), "date_posted": "Recent",
                 })
     except Exception as e:
-        st.warning(f"Note on direct portal search: {e}")
-
+        log.warning("Direct ATS search failed: %s", e)
     return pd.DataFrame(jobs)
 
 
-def normalize_text(text):
-    """Normalizes strings for duplicate matching."""
-    if not isinstance(text, str):
-        return ""
-    return re.sub(r"[^a-zA-Z0-9]", "", text.lower())
-
-
 def merge_and_deduplicate_jobs(df_list):
-    """Combines DataFrames and removes duplicate postings based on Company + Title."""
-    valid_dfs = [
-        df for df in df_list if isinstance(df, pd.DataFrame) and not df.empty
-    ]
-    if not valid_dfs:
+    valid = [d for d in df_list if isinstance(d, pd.DataFrame) and not d.empty]
+    if not valid:
         return pd.DataFrame()
-
-    combined_df = pd.concat(valid_dfs, ignore_index=True)
-
-    combined_df["dedup_key"] = (
-        combined_df["company"].apply(normalize_text)
-        + "_"
-        + combined_df["title"].apply(normalize_text)
-    )
-
-    platform_priority = {
-        "Greenhouse": 1,
-        "Lever": 2,
-        "Ashby": 3,
-        "Workday": 4,
-        "linkedin": 5,
-        "indeed": 6,
-        "zip_recruiter": 7,
-        "glassdoor": 8,
-    }
-    combined_df["priority"] = combined_df["site"].map(
-        lambda x: platform_priority.get(x, 99)
-    )
-
-    combined_df = combined_df.sort_values(by="priority")
-    deduped_df = combined_df.drop_duplicates(subset=["dedup_key"], keep="first")
-    deduped_df = deduped_df.drop(
-        columns=["dedup_key", "priority"], errors="ignore"
-    )
-
-    return deduped_df
+    df = pd.concat(valid, ignore_index=True)
+    df["dedup_key"] = df["company"].apply(normalize_text) + "_" + df["title"].apply(normalize_text)
+    prio = {"Greenhouse": 1, "Lever": 2, "Ashby": 3, "Workday": 4,
+            "linkedin": 5, "indeed": 6, "zip_recruiter": 7, "glassdoor": 8}
+    df["priority"] = df["site"].map(lambda x: prio.get(x, 99))
+    df = df.sort_values("priority").drop_duplicates("dedup_key", keep="first")
+    return df.drop(columns=["dedup_key", "priority"], errors="ignore")
 
 
-# --- SESSION STATE INITIALIZATION ---
-if "selected_jd" not in st.session_state:
-    st.session_state.selected_jd = ""
-if "selected_company" not in st.session_state:
-    st.session_state.selected_company = ""
-if "selected_title" not in st.session_state:
-    st.session_state.selected_title = ""
-if "selected_location" not in st.session_state:
-    st.session_state.selected_location = ""
-if "selected_job_url" not in st.session_state:
-    st.session_state.selected_job_url = ""
+@st.cache_data(ttl=900, show_spinner=False)
+def run_search(term, loc, boards, n, hours, direct):
+    """Cached for 15 min so repeat searches don't re-hit the job boards."""
+    frames = []
+    if boards:
+        frames.append(scrape_jobs(
+            site_name=list(boards), search_term=term, location=loc,
+            results_wanted=n, hours_old=hours, country_indeed="USA",
+            linkedin_fetch_description=True,
+        ))
+    if direct:
+        frames.append(search_direct_ats(term, loc, n))
+    return merge_and_deduplicate_jobs(list(reversed(frames)))
 
 
-# --- RESUME TAILOR HELPERS ---
+# ======================================================================
+# RESUME TAILOR (Gemini + validation + PDF)
+# ======================================================================
+class Contact(BaseModel):
+    email: str = ""
+    phone: str = ""
+    location: str = ""
+    linkedin: str = ""
+
+
+class Job(BaseModel):
+    company: str = ""
+    role: str = ""
+    date: str = ""
+    location: str = ""
+    bullets: list[str] = []
+
+
+class Edu(BaseModel):
+    degree: str = ""
+    school: str = ""
+    date: str = ""
+
+
+class ResumeOut(BaseModel):
+    name: str = ""
+    contact: Contact = Contact()
+    summary: str = ""
+    technical_skills: dict[str, list[str]] = {}
+    professional_experience: list[Job] = []
+    education: list[Edu] = []
+    estimated_ats_score: str = "N/A"
+    added_keywords: list[str] = []
+    missing_keywords: list[str] = []
+    explanation: str = ""
+
+
+def call_gemini(prompt, json_mode=True, retries=3):
+    """Gemini call with exponential backoff and empty-response handling."""
+    last_err = None
+    for attempt in range(retries):
+        try:
+            r = client.models.generate_content(
+                model=MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json" if json_mode else "text/plain",
+                    temperature=0.0 if json_mode else 0.4,
+                ),
+            )
+            if r.text:
+                return r.text.strip()
+            last_err = ValueError("Gemini returned an empty response.")
+        except Exception as e:
+            last_err = e
+            log.warning("Gemini attempt %s failed: %s", attempt + 1, e)
+        time.sleep(2 ** attempt)
+    raise last_err
+
+
 def extract_text_from_pdf(uploaded_file):
-    """Extracts raw text from uploaded PDF resume."""
-    pdf_reader = PyPDF2.PdfReader(uploaded_file)
-    text = ""
-    for page in pdf_reader.pages:
-        extracted = page.extract_text()
-        if extracted:
-            text += extracted
-    return text
+    reader = PyPDF2.PdfReader(uploaded_file)
+    return "\n".join(p.extract_text() or "" for p in reader.pages).strip()
 
 
-def tailor_resume(resume_text, job_description):
-    """Sends prompt to Gemini and enforces rigid JSON schema response."""
+def tailor_resume(resume_text, jd):
+    jd = jd[:MAX_JD_CHARS]
     prompt = f"""
-    You are an expert technical recruiter. 
-    Analyze this candidate's resume:
-    {resume_text}
-    Optimize it against this Job Description:
-    {job_description}
-    CANDIDATE INFO:
-    - Name: Sri Charan Ravva
-    - Email: Sricharan.ravva07@gmail.com
-    - Phone: 616-439-0213
-    - Location: New York, USA
-    - LinkedIn: www.linkedin.com/in/charanravva
+You are an expert technical recruiter.
+Analyze this candidate's resume:
+{resume_text}
+Optimize it against this Job Description:
+{jd}
+CANDIDATE INFO:
+- Name: {PROFILE['name']}
+- Email: {PROFILE['email']}
+- Phone: {PROFILE['phone']}
+- Location: {PROFILE['location']}
+- LinkedIn: {PROFILE['linkedin']}
 
-    STEP 1: TARGET FOCUS IDENTIFICATION
-    Identify the 3 to 5 core themes or highest-priority keywords emphasized most in the JD.
+INTEGRITY RULES (highest priority):
+- NEVER invent employers, job titles, employment dates, degrees, schools or certifications. Copy these exactly from the resume.
+- New bullets must be realistic extensions of the candidate's real experience.
 
-    STEP 2: MANDATORY BULLET RESTRUCTURING & REWRITING (STRICT)
-    For EACH position in professional_experience:
-    1. REORDER: Move or add bullet points that directly match the JD at the start. Generate 9 high-impact bullets for both roles.
-    2. WRITE NEW BULLETS: Generate 1 to 2 BRAND NEW bullet points explicitly describing accomplishment-driven tasks built around missing JD keywords.
-    3. NO TACKING ON / REWRITE ENTIRELY: Rewrite the entire sentence seamlessly around the accomplishment.
-    4. STRUCTURE RULE: Every single bullet point MUST strictly follow: 
-       [Strong Action Verb] + [Context & Business Task] + [Technical Tool Used] + [Quantifiable Business Outcome/Metric].
-    STEP 3: 
-    - DO NOT alter past or current employment job titles inside professional_experience. Only reflect the target position title inside the Professional Summary.
+STEP 1: Identify the 3 to 5 core themes / highest-priority keywords in the JD.
 
-    STEP 4: KEYWORD GAP AUDIT
-    Scan the JD against the master resume across 3 buckets:
-    - Platforms & Tools
-    - Languages & Scripting
-    - Methodologies & Processes
-    - Inject every missing tool and methodology into technical_skills. Reorder so tools mentioned in the JD appear FIRST.
+STEP 2: BULLET RESTRUCTURING (STRICT). For EACH position in professional_experience:
+1. REORDER: put bullets that match the JD first. Produce 9 high-impact bullets per role.
+2. WRITE 1 to 2 BRAND NEW bullets built around missing JD keywords.
+3. Rewrite whole sentences seamlessly; do not tack keywords on.
+4. Every bullet MUST follow: [Strong Action Verb] + [Context & Business Task] + [Technical Tool Used] + [Quantifiable Business Outcome/Metric].
 
-    STEP 5: PROFESSIONAL SUMMARY CUSTOMIZATION
-    Rewrite summary (4–5 sentences max) to directly reflect target role title and core responsibilities. Strip out ALL LaTeX symbols.
+STEP 3: Do NOT alter employment job titles. Reflect the target role title only inside the Professional Summary.
 
-    Output a single JSON object matching this schema:
-    {{
-      "name": "Sri Charan Ravva",
-      "contact": {{ "email": "...", "phone": "...", "location": "...", "linkedin": "..." }},
-      "summary": "Optimized professional summary paragraph",
-      "technical_skills": {{
-         "Category Name": ["Skill 1", "Skill 2"]
-      }},
-      "professional_experience": [
-         {{
-           "company": "...",
-           "role": "...",
-           "date": "...",
-           "location": "...",
-           "bullets": ["Optimized bullet 1", "Optimized bullet 2"]
-         }}
-      ],
-      "education": [
-         {{ "degree": "...", "school": "...", "date": "..." }}
-      ],
-      "estimated_ats_score": "95%",
-      "added_keywords": ["keyword1"],
-      "missing_keywords": ["keyword2"],
-      "explanation": "Brief explanation of updates."
-    }}
-    """
+STEP 4: KEYWORD GAP AUDIT across Platforms & Tools, Languages & Scripting, Methodologies & Processes. Inject missing tools/methodologies into technical_skills, JD-mentioned tools FIRST.
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json", temperature=0.0
-        ),
-    )
+STEP 5: Rewrite the summary (4-5 sentences max) for the target role. No LaTeX symbols.
 
-    # Safety blocks or empty candidates can return None for response.text
-    if not response.text:
-        raise ValueError(
-            "Gemini returned an empty response. Try again or shorten the"
-            " job description."
-        )
-
-    # Defensively strip markdown code fences in case the model adds them
-    raw = response.text.strip()
+Return ONE JSON object with exactly this schema:
+{{
+  "name": "{PROFILE['name']}",
+  "contact": {{"email": "", "phone": "", "location": "", "linkedin": ""}},
+  "summary": "",
+  "technical_skills": {{"Category Name": ["Skill 1", "Skill 2"]}},
+  "professional_experience": [{{"company": "", "role": "", "date": "", "location": "", "bullets": [""]}}],
+  "education": [{{"degree": "", "school": "", "date": ""}}],
+  "estimated_ats_score": "95%",
+  "added_keywords": [""],
+  "missing_keywords": [""],
+  "explanation": "Brief explanation of updates."
+}}
+"""
+    raw = call_gemini(prompt)
     raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
-    return json.loads(raw)
+    try:
+        return ResumeOut(**json.loads(raw))
+    except (json.JSONDecodeError, ValidationError) as e:
+        raise ValueError(f"Model returned malformed resume data: {e}")
 
 
-def create_pdf(data):
-    """Compiles JSON data structure into formatted PDF file."""
-    linkedin_raw = data["contact"].get(
-        "linkedin", "www.linkedin.com/in/charanravva"
+def generate_cover_letter(resume_text, jd, company, title):
+    prompt = f"""
+Write a concise, professional cover letter (3 short paragraphs, under 250 words) for
+{PROFILE['name']} applying to the "{title}" role at {company}.
+Use ONLY facts supported by the resume. Do not invent achievements or numbers.
+Plain text, no markdown, no placeholders in brackets. Sign off with the candidate's name.
+
+RESUME:
+{resume_text}
+
+JOB DESCRIPTION:
+{jd[:MAX_JD_CHARS]}
+"""
+    return call_gemini(prompt, json_mode=False)
+
+
+def create_pdf(d: ResumeOut):
+    """Builds the resume PDF. All model output is HTML-escaped."""
+    e = html.escape
+    c = d.contact
+    linkedin_raw = c.linkedin or PROFILE["linkedin"]
+    linkedin_url = linkedin_raw if linkedin_raw.startswith("http") else f"https://{linkedin_raw}"
+    linkedin_html = f'<a href="{e(linkedin_url)}">{e(linkedin_raw)}</a>'
+
+    skills_html = "".join(
+        f'<p style="margin:2px 0;font-size:10pt;"><strong>{e(cat)}:</strong> {e(", ".join(sk))}</p>'
+        for cat, sk in d.technical_skills.items()
     )
-    linkedin_url = (
-        linkedin_raw
-        if linkedin_raw.startswith("http")
-        else f"https://{linkedin_raw}"
-    )
-    linkedin_html = f'<a href="{linkedin_url}">{linkedin_raw}</a>'
 
-    skills_html = ""
-    for category, skills in data.get("technical_skills", {}).items():
-        skills_html += f"""
-        <p style="margin: 2px 0; font-size: 10pt;">
-            <strong>{category}:</strong> {", ".join(skills)}
-        </p>
-        """
-
-    experience_html = ""
-    for job in data.get("professional_experience", []):
-        bullets_html = "".join([
-            f"<li style='margin-bottom: 2px; font-size: 9.5pt;'>{b}</li>"
-            for b in job.get("bullets", [])
-        ])
-        experience_html += f"""
+    exp_html = ""
+    for j in d.professional_experience:
+        bullets = "".join(
+            f"<li style='margin-bottom:2px;font-size:9.5pt;'>{e(b)}</li>" for b in j.bullets
+        )
+        exp_html += f"""
         <div class="job-block">
-            <table style="width: 100%; margin-top: 4px; margin-bottom: 2px;" cellpadding="0" cellspacing="0">
-                <tr style="-pdf-keep-with-next: true;">
-                    <td style="font-weight: bold; font-size: 10pt; width: 60%;">{job.get('role')}, {job.get('company')}</td>
-                    <td style="text-align: right; font-style: italic; font-size: 10pt; width: 40%;">{job.get('date')} | {job.get('location')}</td>
-                </tr>
-            </table>
-            <ul style="margin-top: 2px; margin-bottom: 6px; padding-left: 18px;">
-                {bullets_html}
-            </ul>
-        </div>
-        """
+          <table style="width:100%;margin-top:4px;margin-bottom:2px;" cellpadding="0" cellspacing="0">
+            <tr style="-pdf-keep-with-next:true;">
+              <td style="font-weight:bold;font-size:10pt;width:60%;">{e(j.role)}, {e(j.company)}</td>
+              <td style="text-align:right;font-style:italic;font-size:10pt;width:40%;">{e(j.date)} | {e(j.location)}</td>
+            </tr>
+          </table>
+          <ul style="margin-top:2px;margin-bottom:6px;padding-left:18px;">{bullets}</ul>
+        </div>"""
 
-    education_html = ""
-    for edu in data.get("education", []):
-        education_html += f"""
-        <div style="page-break-inside: avoid;">
-            <table style="width: 100%; margin-top: 4px;" cellpadding="0" cellspacing="0">
-                <tr>
-                    <td style="font-weight: bold; font-size: 10pt; width: 70%;">{edu.get('degree')}</td>
-                    <td style="text-align: right; font-style: italic; font-size: 10pt; width: 30%;">{edu.get('date')}</td>
-                </tr>
-                <tr>
-                    <td style="font-size: 10pt; font-style: italic;" colspan="2">{edu.get('school')}</td>
-                </tr>
-            </table>
-        </div>
-        """
+    edu_html = "".join(f"""
+        <div style="page-break-inside:avoid;">
+          <table style="width:100%;margin-top:4px;" cellpadding="0" cellspacing="0">
+            <tr><td style="font-weight:bold;font-size:10pt;width:70%;">{e(ed.degree)}</td>
+                <td style="text-align:right;font-style:italic;font-size:10pt;width:30%;">{e(ed.date)}</td></tr>
+            <tr><td style="font-size:10pt;font-style:italic;" colspan="2">{e(ed.school)}</td></tr>
+          </table>
+        </div>""" for ed in d.education)
 
-    html_template = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-    <style>
-        @page {{ size: letter; margin: 0.4in; }}
-        body {{ font-family: calibri; color: #111111; text-align: justify; line-height: 1.25; font-size: 9pt; }}
-        .name {{ text-align: center; font-size: 16pt; font-weight: bold; margin-bottom: 2px; }}
-        .contact {{ text-align: center; font-size: 9.5pt; margin-bottom: 10px; color: #111111; }}
-        .contact a {{ color: #0066CC; text-decoration: underline; }}
-        .section-title {{
-            font-size: 11pt; font-weight: bold; text-transform: uppercase;
-            border-bottom: 1px solid #222222; margin-top: 8px; margin-bottom: 4px;
-            padding-bottom: 1px; page-break-after: avoid; -pdf-keep-with-next: true;
-        }}
-        .summary {{ font-size: 9.5pt; text-align: justify; margin-bottom: 6px; }}
-        .job-block {{ page-break-inside: avoid; margin-bottom: 6px; }}
-    </style>
-    </head>
-    <body>
-        <div class="name">{data.get('name', 'Sri Charan Ravva')}</div>
-        <div class="contact">
-            {data['contact'].get('email', '')} | {data['contact'].get('phone', '')} | {data['contact'].get('location', '')} | {linkedin_html}
-        </div>
-        <div class="section-title">Summary</div>
-        <div class="summary">{data.get('summary', '')}</div>
-        <div class="section-title">Technical Skills</div>
-        {skills_html}
-        <div class="section-title">Professional Experience</div>
-        {experience_html}
-        <div class="section-title">Education</div>
-        {education_html}
-    </body>
-    </html>
-    """
+    page = f"""
+    <!DOCTYPE html><html><head><style>
+      @page {{ size: letter; margin: 0.4in; }}
+      body {{ font-family: calibri; color:#111; text-align:justify; line-height:1.25; font-size:9pt; }}
+      .name {{ text-align:center; font-size:16pt; font-weight:bold; margin-bottom:2px; }}
+      .contact {{ text-align:center; font-size:9.5pt; margin-bottom:10px; }}
+      .contact a {{ color:#0066CC; text-decoration:underline; }}
+      .section-title {{ font-size:11pt; font-weight:bold; text-transform:uppercase;
+          border-bottom:1px solid #222; margin-top:8px; margin-bottom:4px; padding-bottom:1px;
+          page-break-after:avoid; -pdf-keep-with-next:true; }}
+      .summary {{ font-size:9.5pt; text-align:justify; margin-bottom:6px; }}
+      .job-block {{ page-break-inside:avoid; margin-bottom:6px; }}
+    </style></head><body>
+      <div class="name">{e(d.name or PROFILE['name'])}</div>
+      <div class="contact">{e(c.email)} | {e(c.phone)} | {e(c.location)} | {linkedin_html}</div>
+      <div class="section-title">Summary</div><div class="summary">{e(d.summary)}</div>
+      <div class="section-title">Technical Skills</div>{skills_html}
+      <div class="section-title">Professional Experience</div>{exp_html}
+      <div class="section-title">Education</div>{edu_html}
+    </body></html>"""
 
-    result = io.BytesIO()
-    pisa_status = pisa.CreatePDF(html_template, dest=result)
-    if not pisa_status.err:
-        result.seek(0)
-        return result
-    return None
+    out = io.BytesIO()
+    status = pisa.CreatePDF(page, dest=out)
+    if status.err:
+        return None
+    out.seek(0)
+    return out
 
 
-# --- STREAMLIT UI SETUP ---
-st.set_page_config(page_title="AI Resume Tailor & Job Tracker", layout="wide")
+# ======================================================================
+# UI
+# ======================================================================
+st.title("🎯 AI Resume Tailor & Job Tracker")
+tab1, tab2, tab3 = st.tabs(["🔍 Job Scraper", "🎯 Resume Tailor", "📊 Tracker Dashboard"])
 
-tab1, tab2, tab3 = st.tabs([
-    "🔍 Job Scraper",
-    "🎯 Resume Tailor",
-    "📊 Application Tracker Dashboard",
-])
-
-# ==========================================
-# TAB 1: LIVE JOB SCRAPER
-# ==========================================
+# ----------------------------------------------------------------------
+# TAB 1: JOB SCRAPER
+# ----------------------------------------------------------------------
 with tab1:
     st.header("Find Job Postings")
+    timeframes = {"Last 24 Hours": 24, "Last 3 Days": 72, "Last 1 Week": 168, "Last 1 Month": 720}
 
-    timeframe_map = {
-        "Last 24 Hours": 24,
-        "Last 3 Days": 72,
-        "Last 1 Week": 168,
-        "Last 1 Month": 720,
-    }
+    c1, c2, c3, c4 = st.columns([2, 1.5, 1.5, 1])
+    search_term = c1.text_input("Job Title Query", "Marketing Analyst")
+    location = c2.text_input("Location", "United States")
+    tf = c3.selectbox("Date Posted", list(timeframes.keys()), index=0)
+    results_num = c4.number_input("Max Results", 10, 100, 25)
 
-    col_a, col_b, col_c, col_d = st.columns([2, 1.5, 1.5, 1])
-    with col_a:
-        search_term = st.text_input(
-            "Job Title Query", value="Marketing Analyst"
-        )
-    with col_b:
-        location = st.text_input("Location", value="United States")
-    with col_c:
-        selected_timeframe = st.selectbox(
-            "Date Posted", options=list(timeframe_map.keys()), index=0
-        )
-    with col_d:
-        results_num = st.number_input(
-            "Max Results", min_value=10, max_value=100, value=25
-        )
-
-    col_s1, col_s2 = st.columns([3, 1])
-    with col_s1:
-        boards = st.multiselect(
-            "Target Platforms",
-            ["linkedin", "indeed", "zip_recruiter", "glassdoor"],
-            default=["linkedin", "indeed"],
-        )
-    with col_s2:
-        include_direct_ats = st.checkbox(
-            "Include Direct Portals (Greenhouse, Lever)", value=True
-        )
+    c5, c6, c7 = st.columns([2.5, 2, 1.5])
+    boards = c5.multiselect(
+        "Target Platforms", ["linkedin", "indeed", "zip_recruiter", "glassdoor"],
+        default=["linkedin", "indeed"],
+    )
+    exclude_words = c6.text_input(
+        "Exclude titles containing", placeholder="senior, director, intern",
+        help="Comma-separated words to filter out",
+    )
+    include_direct = c7.checkbox("Direct portals (Greenhouse, Lever…)", value=True)
 
     if st.button("Search Fresh Postings", type="primary"):
-        selected_hours = timeframe_map[selected_timeframe]
-
-        with st.spinner(
-            "Scraping live listings from the"
-            f" {selected_timeframe.lower()}..."
-        ):
+        with st.spinner(f"Scraping listings from the {tf.lower()}..."):
             try:
-                # 1. Scrape standard platforms using JobSpy
-                df_jobspy = scrape_jobs(
-                    site_name=boards,
-                    search_term=search_term,
-                    location=location,
-                    results_wanted=results_num,
-                    hours_old=selected_hours,
-                    country_indeed="USA",
-                    linkedin_fetch_description=True,
+                jobs = run_search(
+                    search_term, location, tuple(boards), int(results_num),
+                    timeframes[tf], include_direct,
                 )
+                if not jobs.empty:
+                    jobs = jobs.copy()
+                    jobs["description"] = jobs.get("description", "").fillna("")
+                    jobs["date_posted"] = jobs["date_posted"].astype(str)
 
-                # 2. Optionally scrape direct ATS portals
-                df_ats = pd.DataFrame()
-                if include_direct_ats:
-                    df_ats = search_direct_ats(
-                        job_title=search_term,
-                        location=location,
-                        max_results=results_num,
-                    )
+                    tracked = fetch_all_applications_supabase()
+                    if not tracked.empty:
+                        keys = set(tracked["company"].apply(normalize_text) + "_" + tracked["title"].apply(normalize_text))
+                        jobs["_k"] = jobs["company"].apply(normalize_text) + "_" + jobs["title"].apply(normalize_text)
+                        jobs = jobs[~jobs["_k"].isin(keys)].drop(columns="_k")
 
-                # 3. Merge and deduplicate current search results
-                final_jobs_df = merge_and_deduplicate_jobs([df_ats, df_jobspy])
+                    bad = [w.strip().lower() for w in exclude_words.split(",") if w.strip()]
+                    if bad:
+                        pat = "|".join(re.escape(w) for w in bad)
+                        jobs = jobs[~jobs["title"].str.lower().str.contains(pat, na=False)]
 
-                # 4. Filter out jobs already saved in Supabase tracker
-                tracked_apps = fetch_all_applications_supabase()
-                if not tracked_apps.empty and not final_jobs_df.empty:
-                    tracked_keys = set(
-                        tracked_apps["company"].apply(normalize_text)
-                        + "_"
-                        + tracked_apps["title"].apply(normalize_text)
-                    )
-
-                    final_jobs_df["check_key"] = (
-                        final_jobs_df["company"].apply(normalize_text)
-                        + "_"
-                        + final_jobs_df["title"].apply(normalize_text)
-                    )
-
-                    final_jobs_df = final_jobs_df[
-                        ~final_jobs_df["check_key"].isin(tracked_keys)
-                    ]
-                    final_jobs_df = final_jobs_df.drop(columns=["check_key"])
-
-                if not final_jobs_df.empty:
-                    st.session_state.jobs_df = final_jobs_df
-                    st.success(
-                        f"Found {len(final_jobs_df)} fresh, un-tracked jobs!"
-                    )
+                if not jobs.empty:
+                    st.session_state.jobs_df = jobs.reset_index(drop=True)
+                    st.success(f"Found {len(jobs)} fresh, untracked jobs!")
                 else:
-                    st.warning(
-                        "No new untracked jobs found matching your criteria"
-                        f" within the {selected_timeframe.lower()}."
-                    )
+                    st.session_state.pop("jobs_df", None)
+                    st.warning("No new untracked jobs matched your criteria.")
             except Exception as err:
+                log.exception("scrape failed")
                 st.error(f"Error executing scraper: {err}")
 
-    # Render results table
     if "jobs_df" in st.session_state and not st.session_state.jobs_df.empty:
         df = st.session_state.jobs_df
-
-        st.caption(
-            "💡 **Tip:** Click the **Apply ↗️** link to view the job, or click"
-            " anywhere on a row to select and import it."
-        )
+        st.caption("💡 Select one or more rows. Save them to your tracker, or import one into the Resume Tailor.")
 
         event = st.dataframe(
-            df[[
-                "site",
-                "title",
-                "company",
-                "location",
-                "date_posted",
-                "job_url",
-            ]],
+            df[["site", "title", "company", "location", "date_posted", "job_url"]],
             column_config={
-                "job_url": st.column_config.LinkColumn(
-                    "Apply",
-                    display_text="Apply ↗️",
-                    help="Click to open application page",
-                ),
-                "site": st.column_config.TextColumn("Platform"),
-                "title": st.column_config.TextColumn("Job Title"),
-                "company": st.column_config.TextColumn("Company"),
-                "location": st.column_config.TextColumn("Location"),
-                "date_posted": st.column_config.TextColumn("Posted"),
+                "job_url": st.column_config.LinkColumn("Apply", display_text="Apply ↗️"),
+                "site": "Platform", "title": "Job Title", "company": "Company",
+                "location": "Location", "date_posted": "Posted",
             },
-            on_select="rerun",
-            selection_mode="single-row",
-            use_container_width=True,
-            hide_index=True,
+            on_select="rerun", selection_mode="multi-row",
+            use_container_width=True, hide_index=True,
+        )
+        sel = event.selection.get("rows", [])
+
+        d1, d2 = st.columns([3, 1])
+        d2.download_button(
+            "⬇️ Export results (CSV)", df.drop(columns=["description"], errors="ignore").to_csv(index=False),
+            "job_results.csv", "text/csv", use_container_width=True,
         )
 
-        selected_rows = event.selection.get("rows", [])
-
-        if selected_rows:
-            selected_index = selected_rows[0]
-            selected_row = df.iloc[selected_index]
-
+        if sel:
+            chosen = df.iloc[sel]
             st.markdown("---")
-            st.markdown(
-                f"### Selected: **{selected_row['title']}** at"
-                f" **{selected_row['company']}**"
-            )
+            a1, a2 = st.columns(2)
+            if a1.button(f"💾 Save {len(sel)} job(s) to tracker", use_container_width=True):
+                for _, r in chosen.iterrows():
+                    save_application_supabase(
+                        make_job_id(r["company"], r["title"]), r["company"], r["title"],
+                        r.get("location", ""), r.get("job_url", ""), "N/A", "Saved", "",
+                    )
+                st.toast(f"Saved {len(sel)} job(s) as 'Saved'.", icon="💾")
 
-            col_act1, col_act2 = st.columns([1, 2])
-            with col_act1:
-                st.link_button(
-                    "🔗 Open Job Page",
-                    selected_row["job_url"],
-                    use_container_width=True,
-                )
-            with col_act2:
-                if st.button(
-                    "➡️ Import Description into Resume Tailor",
-                    type="primary",
-                    use_container_width=True,
-                ):
-                    st.session_state.selected_jd = selected_row.get(
-                        "description", ""
-                    )
-                    st.session_state.selected_company = selected_row.get(
-                        "company", ""
-                    )
-                    st.session_state.selected_title = selected_row.get(
-                        "title", ""
-                    )
-                    st.session_state.selected_location = selected_row.get(
-                        "location", ""
-                    )
-                    st.session_state.selected_job_url = selected_row.get(
-                        "job_url", ""
-                    )
-                    st.toast(
-                        "Job imported! Switch to the Resume Tailor tab.",
-                        icon="🎯",
-                    )
-
-            with st.expander("Preview Full Job Description"):
-                st.write(
-                    selected_row.get("description", "No description available.")
-                )
+            if len(sel) == 1:
+                row = chosen.iloc[0]
+                if a2.button("➡️ Import into Resume Tailor", type="primary", use_container_width=True):
+                    st.session_state.selected_jd = str(row.get("description") or "")
+                    st.session_state.selected_company = str(row.get("company") or "")
+                    st.session_state.selected_title = str(row.get("title") or "")
+                    st.session_state.selected_location = str(row.get("location") or "")
+                    st.session_state.selected_job_url = str(row.get("job_url") or "")
+                    st.toast("Imported! Switch to the Resume Tailor tab.", icon="🎯")
+                with st.expander("Preview Job Description"):
+                    st.write(row.get("description") or "No description available.")
+            else:
+                a2.caption("Select a single row to import it into the Tailor.")
         else:
-            st.info(
-                "👆 Click on any job row above to select it for auto-fill."
-            )
+            st.info("👆 Click on job rows above to select them.")
 
-
-# ==========================================
+# ----------------------------------------------------------------------
 # TAB 2: RESUME TAILOR
-# ==========================================
+# ----------------------------------------------------------------------
 with tab2:
     st.header("🎯 AI Resume Tailor")
-    st.write(
-        "Upload a base resume, review or edit the target job description, and"
-        " generate your optimized PDF."
-    )
 
     col1, col2 = st.columns(2)
-
     with col1:
         st.subheader("1. Your Master Resume")
-        uploaded_resume = st.file_uploader("Upload PDF", type=["pdf"])
+        up = st.file_uploader("Upload PDF", type=["pdf"])
+        if up is not None and up.name != st.session_state.master_name:
+            try:
+                txt = extract_text_from_pdf(up)
+                if len(txt) < 200:
+                    st.error("Could not read enough text. Is this a scanned/image PDF?")
+                else:
+                    st.session_state.master_text = txt
+                    st.session_state.master_name = up.name
+            except Exception as e:
+                st.error(f"Could not read PDF: {e}")
+        if st.session_state.master_text:
+            st.success(f"✅ Using **{st.session_state.master_name}** ({len(st.session_state.master_text):,} chars). It stays loaded across jobs.")
+            if st.button("Clear resume"):
+                st.session_state.master_text = ""
+                st.session_state.master_name = ""
+                st.rerun()
 
     with col2:
         st.subheader("2. Target Job Details")
-        company_name = st.text_input(
-            "Company Name",
-            value=st.session_state.selected_company,
-            placeholder="e.g., Intuit, Google, PepsiCo",
-        )
-        job_description = st.text_area(
-            "Paste Job Description Here",
-            value=st.session_state.selected_jd,
-            height=200,
-        )
+        company_name = st.text_input("Company Name", st.session_state.selected_company,
+                                     placeholder="e.g., Intuit, Google, PepsiCo")
+        role_title = st.text_input("Role Title", st.session_state.selected_title,
+                                   placeholder="e.g., Marketing Analyst")
+        job_description = st.text_area("Paste Job Description Here", st.session_state.selected_jd, height=180)
+        if len(job_description) > MAX_JD_CHARS:
+            st.caption(f"⚠️ JD is long; only the first {MAX_JD_CHARS:,} characters will be used.")
+        want_cover = st.checkbox("Also generate a cover letter", value=False)
 
     if st.button("Tailor My Resume", type="primary", use_container_width=True):
-        if uploaded_resume and job_description:
-            with st.spinner(
-                "Analyzing data and generating your optimized resume"
-                " document..."
-            ):
-                try:
-                    base_text = extract_text_from_pdf(uploaded_resume)
-                    result_data = tailor_resume(base_text, job_description)
-                    pdf_buffer = create_pdf(result_data)
-
-                    if pdf_buffer:
-                        st.success("Resume Tailored and Formatted Successfully!")
-                        st.metric(
-                            label="Estimated ATS Match Score",
-                            value=result_data.get(
-                                "estimated_ats_score", "N/A"
-                            ),
-                        )
-                        st.info(
-                            "**Optimization Summary:**"
-                            f" {result_data.get('explanation', '')}"
-                        )
-
-                        colA, colB = st.columns(2)
-                        with colA:
-                            with st.expander("✅ Keywords Integrated"):
-                                st.write(
-                                    ", ".join(
-                                        result_data.get("added_keywords", [])
-                                    )
-                                )
-                        with colB:
-                            with st.expander("❌ Omitted Keywords"):
-                                st.write(
-                                    ", ".join(
-                                        result_data.get("missing_keywords", [])
-                                    )
-                                )
-
-                        # FORMAT FILENAME STRICTLY AS Sri_charan_ravva_<company_name>.pdf
-                        clean_company = (
-                            re.sub(
-                                r"[^a-zA-Z0-9]",
-                                "_",
-                                company_name.strip().lower(),
-                            )
-                            if company_name
-                            else "company"
-                        )
-                        clean_company = re.sub(
-                            r"_+", "_", clean_company
-                        ).strip("_")
-
-                        download_filename = (
-                            f"Sri_charan_ravva_{clean_company}.pdf"
-                        )
-
-                        # Retrieve or fallback title for database storing
-                        stored_title = (
-                            st.session_state.get("selected_title")
-                            or "Target Role"
-                        )
-                        job_id = f"{clean_company}_{re.sub(r'[^a-zA-Z0-9]', '_', stored_title.lower())}"
-
-                        # Save record and upload PDF to Supabase
-                        save_success = save_application_supabase(
-                            job_id=job_id,
-                            company=company_name or "Target Company",
-                            title=stored_title,
-                            location=st.session_state.get(
-                                "selected_location", "USA"
-                            ),
-                            job_url=st.session_state.get(
-                                "selected_job_url", ""
-                            ),
-                            ats_score=result_data.get(
-                                "estimated_ats_score", "N/A"
-                            ),
-                            status="Tailored",
-                            notes=result_data.get("explanation", ""),
-                            pdf_bytes=pdf_buffer.getvalue(),
-                        )
-                        if save_success:
-                            st.toast(
-                                "Saved application record and PDF to Supabase!",
-                                icon="☁️",
-                            )
-
-                        st.download_button(
-                            label="⬇️ Download Optimized Resume (.pdf)",
-                            data=pdf_buffer,
-                            file_name=download_filename,
-                            mime="application/pdf",
-                            type="primary",
-                        )
-                    else:
-                        st.error(
-                            "The PDF rendering engine encountered a layout"
-                            " error processing the generated text."
-                        )
-
-                except Exception as e:
-                    st.error(f"An error occurred during runtime processing: {e}")
+        if not (st.session_state.master_text and job_description.strip()):
+            st.warning("Upload a resume and provide a job description first.")
+        elif not GEMINI_API_KEY:
+            st.error("GEMINI_API_KEY is missing in secrets.")
         else:
-            st.warning(
-                "Please make sure you have uploaded a resume file and provided a"
-                " target job description."
-            )
+            with st.spinner("Tailoring your resume..."):
+                try:
+                    data = tailor_resume(st.session_state.master_text, job_description)
+                    pdf_buf = create_pdf(data)
+                    if not pdf_buf:
+                        st.error("PDF rendering failed on the generated content.")
+                    else:
+                        cover = None
+                        if want_cover:
+                            cover = generate_cover_letter(
+                                st.session_state.master_text, job_description,
+                                company_name or "the company", role_title or "the role",
+                            )
+                        title = role_title or "Target Role"
+                        job_id = make_job_id(company_name, title)
+                        saved = save_application_supabase(
+                            job_id, company_name or "Target Company", title,
+                            st.session_state.selected_location or "USA",
+                            st.session_state.selected_job_url, data.estimated_ats_score,
+                            "Tailored", data.explanation, pdf_buf.getvalue(),
+                        )
+                        slug = re.sub(r"_+", "_", re.sub(r"[^a-zA-Z0-9]", "_", (company_name or "company").lower())).strip("_")
+                        st.session_state.tailor_out = {
+                            "data": data, "pdf": pdf_buf.getvalue(), "cover": cover,
+                            "job_id": job_id, "saved": saved,
+                            "filename": f"{PROFILE['name'].replace(' ', '_')}_{slug}.pdf",
+                        }
+                except Exception as e:
+                    log.exception("tailor failed")
+                    st.error(f"Something went wrong: {e}")
 
+    # Results persist across reruns (download clicks no longer wipe them)
+    out = st.session_state.tailor_out
+    if out:
+        data = out["data"]
+        st.divider()
+        st.success("Resume tailored and saved to your tracker!" if out["saved"] else "Resume tailored (tracker not connected).")
+        m1, m2 = st.columns([1, 3])
+        m1.metric("AI-Estimated ATS Match", data.estimated_ats_score,
+                  help="A model estimate, not a real ATS result.")
+        m2.info(f"**Optimization summary:** {data.explanation}")
 
-# ==========================================
-# TAB 3: APPLICATION TRACKER DASHBOARD
-# ==========================================
+        k1, k2 = st.columns(2)
+        with k1.expander("✅ Keywords integrated"):
+            st.write(", ".join(data.added_keywords) or "None")
+        with k2.expander("❌ Keywords not covered"):
+            st.write(", ".join(data.missing_keywords) or "None")
+
+        with st.expander("👀 Preview tailored content"):
+            st.markdown(f"**Summary:** {data.summary}")
+            for j in data.professional_experience:
+                st.markdown(f"**{j.role}, {j.company}** ({j.date})")
+                for b in j.bullets:
+                    st.markdown(f"- {b}")
+            st.caption("⚠️ Review new bullets and metrics. Make sure every claim is true before you send it.")
+
+        b1, b2, b3 = st.columns(3)
+        b1.download_button("⬇️ Download Resume (.pdf)", out["pdf"], out["filename"],
+                           "application/pdf", type="primary", use_container_width=True)
+        if out["cover"]:
+            b2.download_button("⬇️ Download Cover Letter (.txt)", out["cover"],
+                               out["filename"].replace(".pdf", "_cover_letter.txt"),
+                               "text/plain", use_container_width=True)
+        if b3.button("✅ Mark as Applied", use_container_width=True):
+            update_application_status_supabase(out["job_id"], "Applied")
+            st.toast("Marked as applied!", icon="🚀")
+
+        if out["cover"]:
+            with st.expander("📝 Cover letter"):
+                st.write(out["cover"])
+
+# ----------------------------------------------------------------------
+# TAB 3: DASHBOARD
+# ----------------------------------------------------------------------
 with tab3:
     st.header("📊 Application Tracker Dashboard")
+    raw = fetch_all_applications_supabase()
 
-    raw_df = fetch_all_applications_supabase()
-
-    if raw_df.empty:
-        st.info(
-            "No applications tracked yet. Tailor a resume to populate this"
-            " tracker!"
-        )
+    if raw.empty:
+        st.info("No applications tracked yet. Save a job or tailor a resume to get started.")
     else:
-        apps_df = prepare_dashboard_df(raw_df)
-
+        apps = prepare_dashboard_df(raw)
         now = pd.Timestamp.now(tz=LOCAL_TZ)
         today = pd.Timestamp(now.date())
-        yesterday = today - pd.Timedelta(days=1)
+        yday = today - pd.Timedelta(days=1)
+        applied = apps[apps["status"].isin(APPLIED_STATUSES)]
 
-        applied_df = apps_df[apps_df["status"].isin(APPLIED_STATUSES)]
+        def cnt(series, a, b):
+            return int(((series >= a) & (series <= b)).sum())
 
-        def count_between(series, start, end):
-            return int(((series >= start) & (series <= end)).sum())
+        a_today = cnt(applied["applied_day"], today, today)
+        a_yday = cnt(applied["applied_day"], yday, yday)
+        l7 = cnt(applied["applied_day"], today - pd.Timedelta(days=6), today)
+        p7 = cnt(applied["applied_day"], today - pd.Timedelta(days=13), today - pd.Timedelta(days=7))
 
-        applied_today = count_between(applied_df["applied_day"], today, today)
-        applied_yday = count_between(
-            applied_df["applied_day"], yesterday, yesterday
-        )
-        last7 = count_between(
-            applied_df["applied_day"], today - pd.Timedelta(days=6), today
-        )
-        prev7 = count_between(
-            applied_df["applied_day"],
-            today - pd.Timedelta(days=13),
-            today - pd.Timedelta(days=7),
-        )
-
-        # Streak of consecutive days with at least one application
-        days_with_apps = set(applied_df["applied_day"].dropna())
-        cursor = today if today in days_with_apps else yesterday
+        days_set = set(applied["applied_day"].dropna())
+        cur = today if today in days_set else yday
         streak = 0
-        while cursor in days_with_apps:
+        while cur in days_set:
             streak += 1
-            cursor -= pd.Timedelta(days=1)
+            cur -= pd.Timedelta(days=1)
 
-        # ---------- TODAY'S FOCUS ----------
         st.subheader(f"🔥 Today · {now.strftime('%A, %b %d')}")
-        t1, t2, t3, t4 = st.columns([1.2, 1.2, 1.2, 1.6])
-        with t4:
-            daily_goal = st.number_input(
-                "Daily goal",
-                min_value=1,
-                max_value=200,
-                value=10,
-                key="daily_goal",
-            )
-        t1.metric(
-            "Applied Today",
-            applied_today,
-            delta=applied_today - applied_yday,
-            help="Delta compares to yesterday",
-        )
-        t2.metric(
-            "Last 7 Days",
-            last7,
-            delta=last7 - prev7,
-            help="Delta compares to the previous 7 days",
-        )
-        t3.metric("Streak 🔥", f"{streak} day{'s' if streak != 1 else ''}")
-        st.progress(
-            min(applied_today / daily_goal, 1.0),
-            text=(
-                f"{applied_today} / {daily_goal} applications today"
-                + (" 🎉 Goal hit!" if applied_today >= daily_goal else "")
-            ),
-        )
-
+        t1, t2, t3c, t4 = st.columns([1.2, 1.2, 1.2, 1.6])
+        goal = t4.number_input("Daily goal", 1, 200, 10, key="daily_goal")
+        t1.metric("Applied Today", a_today, delta=a_today - a_yday, help="vs. yesterday")
+        t2.metric("Last 7 Days", l7, delta=l7 - p7, help="vs. previous 7 days")
+        t3c.metric("Streak 🔥", f"{streak} day{'s' if streak != 1 else ''}")
+        st.progress(min(a_today / goal, 1.0),
+                    text=f"{a_today} / {goal} applications today" + (" 🎉 Goal hit!" if a_today >= goal else ""))
         st.divider()
 
-        # ---------- PIPELINE KPIs ----------
-        total = len(apps_df)
-        n_applied = len(applied_df)
-        n_interview = int(
-            apps_df["status"].isin(["Interviewing", "Offer"]).sum()
-        )
-        n_offer = int((apps_df["status"] == "Offer").sum())
-        n_backlog = int((apps_df["status"] == "Tailored").sum())
-        avg_ats = apps_df["ats_num"].mean()
+        total, n_app = len(apps), len(applied)
+        n_int = int(apps["status"].isin(["Interviewing", "Offer"]).sum())
+        n_off = int((apps["status"] == "Offer").sum())
+        n_back = int(apps["status"].isin(["Saved", "Tailored"]).sum())
+        avg_ats = apps["ats_num"].mean()
 
-        k1, k2, k3, k4, k5, k6 = st.columns(6)
-        k1.metric("Total Tracked", total)
-        k2.metric("To Apply 📥", n_backlog, help="Tailored but not yet applied")
-        k3.metric("Applied", n_applied)
-        k4.metric(
-            "Interview Rate",
-            f"{n_interview / n_applied * 100:.1f}%" if n_applied else "—",
-            help="Interviewing + Offer, divided by all applied",
-        )
-        k5.metric("Offers 🍾", n_offer)
-        k6.metric(
-            "Avg ATS Match",
-            f"{avg_ats:.1f}%" if pd.notna(avg_ats) else "N/A",
-        )
+        k = st.columns(6)
+        k[0].metric("Total Tracked", total)
+        k[1].metric("To Apply 📥", n_back, help="Saved or tailored, not yet applied")
+        k[2].metric("Applied", n_app)
+        k[3].metric("Interview Rate", f"{n_int / n_app * 100:.1f}%" if n_app else "—")
+        k[4].metric("Offers 🍾", n_off)
+        k[5].metric("Avg ATS", f"{avg_ats:.1f}%" if pd.notna(avg_ats) else "N/A")
 
+        # Follow-up radar
+        fu_days = st.slider("Follow-up reminder after (days)", 3, 21, 7)
+        stale = apps[(apps["status"] == "Applied") & (apps["applied_day"] <= today - pd.Timedelta(days=fu_days))].copy()
+        if not stale.empty:
+            stale["days_waiting"] = (today - stale["applied_day"]).dt.days
+            with st.expander(f"⏰ {len(stale)} application(s) need a follow-up", expanded=True):
+                st.dataframe(
+                    stale.sort_values("days_waiting", ascending=False)[["company", "title", "days_waiting", "job_url"]],
+                    column_config={
+                        "days_waiting": "Days waiting",
+                        "job_url": st.column_config.LinkColumn("Job", display_text="View ↗️"),
+                    },
+                    hide_index=True, use_container_width=True,
+                )
         st.divider()
 
-        # ---------- ACTIVITY CHARTS ----------
-        range_choice = st.radio(
-            "Chart range",
-            ["7 days", "14 days", "30 days", "90 days", "All time"],
-            index=2,
-            horizontal=True,
-        )
-        if range_choice == "All time":
-            start_day = apps_df["created_day"].min()
-        else:
-            start_day = today - pd.Timedelta(
-                days=int(range_choice.split()[0]) - 1
-            )
-        all_days = pd.date_range(start_day, today, freq="D")
-
-        tailored_daily = (
-            apps_df.groupby("created_day")
-            .size()
-            .reindex(all_days, fill_value=0)
-        )
-        applied_daily = (
-            applied_df.groupby("applied_day")
-            .size()
-            .reindex(all_days, fill_value=0)
-        )
-
-        daily_long = pd.DataFrame({
-            "Day": list(all_days) * 2,
-            "Type": ["Tailored"] * len(all_days) + ["Applied"] * len(all_days),
-            "Count": list(tailored_daily.values) + list(applied_daily.values),
+        # Charts
+        rng = st.radio("Chart range", ["7 days", "14 days", "30 days", "90 days", "All time"], index=2, horizontal=True)
+        start = apps["created_day"].min() if rng == "All time" else today - pd.Timedelta(days=int(rng.split()[0]) - 1)
+        days = pd.date_range(start, today, freq="D")
+        tail_d = apps.groupby("created_day").size().reindex(days, fill_value=0)
+        app_d = applied.groupby("applied_day").size().reindex(days, fill_value=0)
+        long = pd.DataFrame({
+            "Day": list(days) * 2,
+            "Type": ["Tracked"] * len(days) + ["Applied"] * len(days),
+            "Count": list(tail_d.values) + list(app_d.values),
         })
 
-        cA, cB = st.columns(2)
-        with cA:
+        ca, cb = st.columns(2)
+        with ca:
             st.markdown("##### 📅 Daily Activity")
-            daily_chart = (
-                alt.Chart(daily_long)
-                .mark_bar()
-                .encode(
+            st.altair_chart(
+                alt.Chart(long).mark_bar().encode(
                     x=alt.X("Day:T", title=None, axis=alt.Axis(format="%b %d")),
                     y=alt.Y("Count:Q", title=None),
                     color=alt.Color("Type:N", legend=alt.Legend(orient="top")),
-                    xOffset="Type:N",
                     tooltip=["Day:T", "Type:N", "Count:Q"],
-                )
-                .properties(height=280)
+                ).properties(height=260),
+                use_container_width=True,
             )
-            st.altair_chart(daily_chart, use_container_width=True)
-
-        with cB:
+        with cb:
             st.markdown("##### 📈 Cumulative Applications")
-            if applied_df.empty:
-                st.caption("No applications marked as Applied yet.")
+            if applied.empty:
+                st.caption("Nothing marked as Applied yet.")
             else:
-                cum_range = pd.date_range(
-                    applied_df["applied_day"].min(), today, freq="D"
-                )
-                cumulative = (
-                    applied_df.groupby("applied_day")
-                    .size()
-                    .reindex(cum_range, fill_value=0)
-                    .cumsum()
-                )
-                cum_df = pd.DataFrame({
-                    "Day": cumulative.index,
-                    "Total Applied": cumulative.values,
-                })
-                cum_chart = (
-                    alt.Chart(cum_df)
-                    .mark_area(line=True, opacity=0.25)
-                    .encode(
-                        x=alt.X(
-                            "Day:T", title=None, axis=alt.Axis(format="%b %d")
-                        ),
-                        y=alt.Y("Total Applied:Q", title=None),
-                        tooltip=["Day:T", "Total Applied:Q"],
-                    )
-                    .properties(height=280)
-                )
-                st.altair_chart(cum_chart, use_container_width=True)
+                full = pd.date_range(applied["applied_day"].min(), today, freq="D")
+                st.line_chart(applied.groupby("applied_day").size().reindex(full, fill_value=0).cumsum(), height=260)
 
-        cC, cD, cE = st.columns([1.2, 1, 1])
-        with cC:
+        cc, cd, ce = st.columns([1.2, 1, 1])
+        with cc:
             st.markdown("##### 🪜 Pipeline Funnel")
-            funnel = [
-                ("Tracked", total),
-                ("Applied", n_applied),
-                ("Interviewing / Offer", n_interview),
-                ("Offer", n_offer),
-            ]
-            for label, val in funnel:
-                pct = val / total if total else 0
-                st.progress(pct, text=f"{label}: {val}")
-
-        with cD:
+            for label, v in [("Tracked", total), ("Applied", n_app), ("Interviewing / Offer", n_int), ("Offer", n_off)]:
+                st.progress(v / total if total else 0, text=f"{label}: {v}")
+        with cd:
             st.markdown("##### 🏷️ Status Breakdown")
-            status_counts = (
-                apps_df["status"]
-                .value_counts()
-                .reindex(STATUSES, fill_value=0)
-                .rename_axis("Status")
-                .reset_index(name="Count")
+            sc = apps["status"].value_counts().reindex(STATUSES, fill_value=0).rename_axis("Status").reset_index(name="Count")
+            st.altair_chart(
+                alt.Chart(sc).mark_bar().encode(
+                    x=alt.X("Status:N", sort=STATUSES, title=None), y=alt.Y("Count:Q", title=None),
+                    color=alt.Color("Status:N", legend=None, sort=STATUSES), tooltip=["Status", "Count"],
+                ).properties(height=220),
+                use_container_width=True,
             )
-            status_chart = (
-                alt.Chart(status_counts)
-                .mark_bar()
-                .encode(
-                    x=alt.X("Status:N", sort=STATUSES, title=None),
-                    y=alt.Y("Count:Q", title=None),
-                    color=alt.Color("Status:N", legend=None, sort=STATUSES),
-                    tooltip=["Status", "Count"],
-                )
-                .properties(height=220)
-            )
-            st.altair_chart(status_chart, use_container_width=True)
-
-        with cE:
+        with ce:
             st.markdown("##### 🏢 Top Companies")
-            top_companies = (
-                apps_df["company"]
-                .value_counts()
-                .head(8)
-                .rename_axis("Company")
-                .reset_index(name="Count")
-            )
-            comp_chart = (
-                alt.Chart(top_companies)
-                .mark_bar()
-                .encode(
-                    y=alt.Y("Company:N", sort="-x", title=None),
-                    x=alt.X("Count:Q", title=None),
-                    tooltip=["Company", "Count"],
-                )
-                .properties(height=220)
-            )
-            st.altair_chart(comp_chart, use_container_width=True)
+            st.bar_chart(apps["company"].value_counts().head(8), horizontal=True, height=220)
 
         st.divider()
 
-        # ---------- TRACKER TABLE (filter + bulk edit) ----------
+        # Table + bulk edit
         st.subheader("🗂️ All Applications")
-
         f1, f2, f3 = st.columns([2, 2, 1.5])
-        with f1:
-            search_q = st.text_input(
-                "🔎 Search company / title", placeholder="e.g. Intuit"
-            )
-        with f2:
-            status_filter = st.multiselect("Status", STATUSES, default=STATUSES)
-        with f3:
-            date_scope = st.selectbox(
-                "Tracked", ["All time", "Today", "Last 7 days", "Last 30 days"]
-            )
+        q = f1.text_input("🔎 Search company / title")
+        sf = f2.multiselect("Status", STATUSES, default=STATUSES)
+        scope = f3.selectbox("Tracked", ["All time", "Today", "Last 7 days", "Last 30 days"])
 
-        view_df = apps_df[apps_df["status"].isin(status_filter)]
-        if search_q:
-            q = search_q.lower()
-            view_df = view_df[
-                view_df["company"].str.lower().str.contains(q, na=False)
-                | view_df["title"].str.lower().str.contains(q, na=False)
-            ]
-        scope_days = {"Today": 0, "Last 7 days": 6, "Last 30 days": 29}
-        if date_scope in scope_days:
-            view_df = view_df[
-                view_df["created_day"]
-                >= today - pd.Timedelta(days=scope_days[date_scope])
-            ]
+        view = apps[apps["status"].isin(sf)]
+        if q:
+            ql = q.lower()
+            view = view[view["company"].str.lower().str.contains(ql, na=False) | view["title"].str.lower().str.contains(ql, na=False)]
+        sd = {"Today": 0, "Last 7 days": 6, "Last 30 days": 29}
+        if scope in sd:
+            view = view[view["created_day"] >= today - pd.Timedelta(days=sd[scope])]
 
-        st.caption(
-            f"Showing {len(view_df)} of {total} · Edit the **Status** column"
-            " directly, then click Save."
-        )
+        src = view[["job_id", "company", "title", "status", "ats_score", "applied_at", "created_at", "job_url"]].copy()
+        src["applied_at"] = src["applied_at"].dt.tz_localize(None)
+        src["created_at"] = src["created_at"].dt.tz_localize(None)
+        src = src.reset_index(drop=True)
 
-        editor_src = view_df[[
-            "job_id",
-            "company",
-            "title",
-            "status",
-            "ats_score",
-            "applied_at",
-            "created_at",
-            "job_url",
-        ]].copy()
-        editor_src["applied_at"] = editor_src["applied_at"].dt.tz_localize(None)
-        editor_src["created_at"] = editor_src["created_at"].dt.tz_localize(None)
-        editor_src = editor_src.reset_index(drop=True)
+        h1, h2 = st.columns([4, 1])
+        h1.caption(f"Showing {len(src)} of {total}. Edit **Status** inline, then Save.")
+        h2.download_button("⬇️ Export CSV", src.drop(columns="job_id").to_csv(index=False),
+                           "applications.csv", "text/csv", use_container_width=True)
 
         edited = st.data_editor(
-            editor_src,
+            src,
             column_config={
-                "job_id": None,  # hidden
-                "company": st.column_config.TextColumn("Company"),
-                "title": st.column_config.TextColumn("Title"),
-                "status": st.column_config.SelectboxColumn(
-                    "Status", options=STATUSES, required=True
-                ),
-                "ats_score": st.column_config.TextColumn("ATS"),
-                "applied_at": st.column_config.DatetimeColumn(
-                    "Applied On", format="D MMM, h:mm a"
-                ),
-                "created_at": st.column_config.DatetimeColumn(
-                    "Tracked On", format="D MMM, h:mm a"
-                ),
-                "job_url": st.column_config.LinkColumn(
-                    "Job", display_text="View ↗️"
-                ),
+                "job_id": None, "company": "Company", "title": "Title",
+                "status": st.column_config.SelectboxColumn("Status", options=STATUSES, required=True),
+                "ats_score": "ATS",
+                "applied_at": st.column_config.DatetimeColumn("Applied On", format="D MMM, h:mm a"),
+                "created_at": st.column_config.DatetimeColumn("Tracked On", format="D MMM, h:mm a"),
+                "job_url": st.column_config.LinkColumn("Job", display_text="View ↗️"),
             },
-            disabled=[
-                "company",
-                "title",
-                "ats_score",
-                "applied_at",
-                "created_at",
-                "job_url",
-            ],
-            hide_index=True,
-            use_container_width=True,
-            key="tracker_editor",
+            disabled=["company", "title", "ats_score", "applied_at", "created_at", "job_url"],
+            hide_index=True, use_container_width=True, key="tracker_editor",
         )
-
-        changed = edited[edited["status"] != editor_src["status"]]
-        if not changed.empty:
-            if st.button(
-                f"💾 Save {len(changed)} status change(s)", type="primary"
-            ):
-                for _, r in changed.iterrows():
-                    update_application_status_supabase(r["job_id"], r["status"])
-                st.toast(f"Updated {len(changed)} application(s)!", icon="✅")
-                st.rerun()
+        changed = edited[edited["status"] != src["status"]]
+        if not changed.empty and st.button(f"💾 Save {len(changed)} status change(s)", type="primary"):
+            for _, r in changed.iterrows():
+                update_application_status_supabase(r["job_id"], r["status"])
+            st.toast(f"Updated {len(changed)} application(s)!", icon="✅")
+            st.rerun()
 
         st.divider()
 
-        # ---------- APPLICATION MANAGER ----------
+        # Manager
         st.subheader("📝 Application Manager")
+        opts = {f"{r['company']} - {r['title']} ({r['status']})": r["job_id"] for _, r in apps.iterrows()}
+        label = st.selectbox("Select an application:", list(opts.keys()))
+        app = apps[apps["job_id"] == opts[label]].iloc[0]
 
-        job_options = {
-            f"{row['company']} - {row['title']} ({row['status']})": row["job_id"]
-            for _, row in apps_df.iterrows()
-        }
-        selected_label = st.selectbox(
-            "Select an application to manage:", list(job_options.keys())
-        )
-        selected_id = job_options[selected_label]
-        app = apps_df[apps_df["job_id"] == selected_id].iloc[0]
-
-        col_d1, col_d2 = st.columns([2, 1])
-
-        with col_d1:
+        m1, m2 = st.columns([2, 1])
+        with m1:
             st.markdown(f"### **{app['title']}** at **{app['company']}**")
+            q1, q2 = st.columns(2)
+            if app["job_url"]:
+                q1.link_button("🔗 Open Job Posting", app["job_url"], use_container_width=True)
+            if app["status"] in ("Saved", "Tailored") and q2.button("✅ Mark as Applied", type="primary", use_container_width=True):
+                update_application_status_supabase(app["job_id"], "Applied")
+                st.toast("Marked as applied!", icon="🚀")
+                st.rerun()
 
-            qa1, qa2 = st.columns(2)
-            with qa1:
-                if app["job_url"]:
-                    st.link_button(
-                        "🔗 Open Original Job Posting",
-                        app["job_url"],
-                        use_container_width=True,
-                    )
-            with qa2:
-                if app["status"] == "Tailored":
-                    if st.button(
-                        "✅ Mark as Applied (1-click)",
-                        type="primary",
-                        use_container_width=True,
-                    ):
-                        update_application_status_supabase(
-                            app["job_id"], "Applied"
-                        )
-                        st.toast("Marked as applied!", icon="🚀")
-                        st.rerun()
-
-            with st.form(f"update_form_{app['job_id']}"):
-                current_status = (
-                    app["status"] if app["status"] in STATUSES else "Tailored"
-                )
-                new_status = st.selectbox(
-                    "Update Status:",
-                    options=STATUSES,
-                    index=STATUSES.index(current_status),
-                )
-                new_notes = st.text_area(
-                    "Notes (Recruiter contacts, call dates, follow-up actions):",
-                    value=app["notes"] if app["notes"] else "",
-                )
+            with st.form(f"form_{app['job_id']}"):
+                cur_s = app["status"] if app["status"] in STATUSES else "Tailored"
+                ns = st.selectbox("Update Status:", STATUSES, index=STATUSES.index(cur_s))
+                nn = st.text_area("Notes (recruiter contacts, call dates, follow-ups):", value=app["notes"])
                 if st.form_submit_button("💾 Save Status & Notes"):
-                    update_application_status_supabase(
-                        app["job_id"], new_status, new_notes
-                    )
-                    st.toast("Application status updated!", icon="✅")
+                    update_application_status_supabase(app["job_id"], ns, nn)
+                    st.toast("Saved!", icon="✅")
                     st.rerun()
 
-        with col_d2:
+        with m2:
             st.markdown("#### **Resume File**")
-            st.info(f"**ATS Match Score:** {app['ats_score']}")
+            st.info(f"**ATS Match:** {app['ats_score'] or 'N/A'}")
             if pd.notna(app["applied_at"]):
-                st.caption(
-                    f"Applied: {app['applied_at'].strftime('%b %d, %Y %I:%M %p')}"
-                )
+                st.caption(f"Applied: {app['applied_at'].strftime('%b %d, %Y %I:%M %p')}")
             if app["pdf_path"]:
-                pdf_bytes = download_pdf_from_supabase(app["pdf_path"])
-                if pdf_bytes:
-                    st.download_button(
-                        label="⬇️ Retrieve Saved Resume PDF",
-                        data=pdf_bytes,
-                        file_name=f"Sri_charan_ravva_{app['company']}.pdf",
-                        mime="application/pdf",
-                        use_container_width=True,
-                    )
+                pdfb = download_pdf_from_supabase(app["pdf_path"])
+                if pdfb:
+                    st.download_button("⬇️ Retrieve Saved Resume", pdfb,
+                                       f"{PROFILE['name'].replace(' ', '_')}_{app['company']}.pdf",
+                                       "application/pdf", use_container_width=True)
             else:
-                st.write("No PDF associated with this record.")
-
+                st.write("No PDF yet. Tailor a resume for this job.")
             st.markdown("---")
-            confirm_del = st.checkbox(
-                "Confirm delete", key=f"del_{app['job_id']}"
-            )
-            if st.button(
-                "🗑️ Delete Record", type="secondary", disabled=not confirm_del
-            ):
+            ok = st.checkbox("Confirm delete", key=f"del_{app['job_id']}")
+            if st.button("🗑️ Delete Record", disabled=not ok):
                 delete_application_supabase(app["job_id"], app["pdf_path"])
-                st.toast("Application record removed.")
+                st.toast("Application removed.")
                 st.rerun()
