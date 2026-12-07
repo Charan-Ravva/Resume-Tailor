@@ -42,6 +42,33 @@ supabase_client = get_supabase_client()
 
 
 # --- SUPABASE DATABASE & STORAGE HELPERS ---
+@st.cache_data(ttl=60)
+def fetch_all_applications_supabase():
+    """Fetches all applications from Supabase in batches to bypass the 1,000-row limit."""
+    if not supabase_client:
+        return pd.DataFrame()
+
+    all_rows = []
+    page_size = 1000
+    start = 0
+
+    while True:
+        res = (
+            supabase_client.table("applications")
+            .select("*")
+            .order("created_at", desc=True)
+            .range(start, start + page_size - 1)
+            .execute()
+        )
+        batch = res.data or []
+        all_rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        start += page_size
+
+    return pd.DataFrame(all_rows) if all_rows else pd.DataFrame()
+
+
 def save_application_supabase(
     job_id,
     company,
@@ -83,20 +110,8 @@ def save_application_supabase(
     }
 
     supabase_client.table("applications").upsert(data).execute()
+    fetch_all_applications_supabase.clear()
     return True
-
-
-def fetch_all_applications_supabase():
-    """Fetches all applications from Supabase ordered by date created."""
-    if not supabase_client:
-        return pd.DataFrame()
-    res = (
-        supabase_client.table("applications")
-        .select("*")
-        .order("created_at", desc=True)
-        .execute()
-    )
-    return pd.DataFrame(res.data) if res.data else pd.DataFrame()
 
 
 def download_pdf_from_supabase(pdf_filename):
@@ -117,6 +132,7 @@ def update_application_status_supabase(job_id, status, notes):
     supabase_client.table("applications").update(
         {"status": status, "notes": notes}
     ).eq("job_id", job_id).execute()
+    fetch_all_applications_supabase.clear()
 
 
 def delete_application_supabase(job_id, pdf_filename):
@@ -131,6 +147,7 @@ def delete_application_supabase(job_id, pdf_filename):
             supabase_client.storage.from_("resumes").remove([pdf_filename])
         except Exception:
             pass
+    fetch_all_applications_supabase.clear()
 
 
 # --- SEARCH & DEDUPLICATION HELPERS ---
@@ -915,12 +932,10 @@ with tab3:
                         "Rejected",
                     ].index(current_status),
                 )
-
                 new_notes = st.text_area(
                     "Notes (Recruiter contacts, call dates, follow-up actions):",
                     value=app["notes"] if app["notes"] else "",
                 )
-
                 if st.form_submit_button("💾 Save Status & Notes"):
                     update_application_status_supabase(
                         app["job_id"], new_status, new_notes
@@ -931,7 +946,6 @@ with tab3:
         with col_d2:
             st.markdown("#### **Resume File**")
             st.info(f"**ATS Match Score:** {app['ats_score']}")
-
             if app["pdf_path"]:
                 pdf_bytes = download_pdf_from_supabase(app["pdf_path"])
                 if pdf_bytes:
