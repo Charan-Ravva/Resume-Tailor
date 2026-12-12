@@ -460,9 +460,9 @@ def create_pdf(d: ResumeOut):
     """Builds the resume PDF. All model output is HTML-escaped."""
     e = html.escape
     c = d.contact
-    linkedin_raw = c.linkedin or PROFILE["linkedin"]
+    linkedin_raw = PROFILE["linkedin"].strip() if "linkedin.com" in PROFILE["linkedin"].lower() else "www.linkedin.com/in/charanravva"
     linkedin_url = linkedin_raw if linkedin_raw.startswith("http") else f"https://{linkedin_raw}"
-    linkedin_html = f'<a href="{e(linkedin_url)}">{e(linkedin_raw)}</a>'
+    linkedin_html = f'<a href="{e(linkedin_url)}">LinkedIn</a>'
 
     skills_html = "".join(
         f'<p style="margin:2px 0;font-size:10pt;"><strong>{e(cat)}:</strong> {e(", ".join(sk))}</p>'
