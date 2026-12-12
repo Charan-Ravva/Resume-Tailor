@@ -505,7 +505,8 @@ def create_pdf(d: ResumeOut):
           border-bottom:1px solid #222; margin-top:8px; margin-bottom:4px; padding-bottom:1px;
           page-break-after:avoid; -pdf-keep-with-next:true; }}
       .summary {{ font-size:9.5pt; text-align:justify; margin-bottom:6px; }}
-      .job-block {{ page-break-inside:avoid; margin-bottom:6px; }}
+      .job-block {{ margin-bottom:6px; }}
+      .job-block li {{ page-break-inside:avoid; }}
     </style></head><body>
       <div class="name">{e(d.name or PROFILE['name'])}</div>
       <div class="contact">{e(c.email)} | {e(c.phone)} | {e(c.location)} | {linkedin_html}</div>
