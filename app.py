@@ -406,17 +406,31 @@ INTEGRITY RULES (highest priority):
 
 STEP 1: Identify the 3 to 5 core themes / highest-priority keywords in the JD.
 
-STEP 2: BULLET RESTRUCTURING (STRICT). For EACH position in professional_experience:
-1. REORDER: put bullets that match the JD first. Produce 9 high-impact bullets per role.
-2. WRITE 1 to 2 BRAND NEW bullets built around missing JD keywords.
-3. Rewrite whole sentences seamlessly; do not tack keywords on.
-4. Every bullet MUST follow: [Strong Action Verb] + [Context & Business Task] + [Technical Tool Used] + [Quantifiable Business Outcome/Metric].
+2. Comprehensive Keyword Gap Audit & Integration:
 
-STEP 3: Do NOT alter employment job titles. Reflect the target role title only inside the Professional Summary.
+Categorical Gap Scan: Perform an internal scan comparing the JD against the master resume across four distinct buckets:
 
-STEP 4: KEYWORD GAP AUDIT across Platforms & Tools, Languages & Scripting, Methodologies & Processes. Inject missing tools/methodologies into technical_skills, JD-mentioned tools FIRST.
+Platforms & Tools: (e.g., Marketo, Databricks, Postman, Adobe Analytics, SFMC).
 
-STEP 5: Rewrite the summary (4-5 sentences max) for the target role. No LaTeX symbols.
+Languages & Scripting: (e.g., HTML, CSS, JavaScript, AMPScript, SQL, Python).
+
+Methodologies & Processes: (e.g., QA Testing, Data Signal Activation, Lead Scoring, Campaign Lifecycle).
+
+Domain Terminology: (e.g., Pipeline Velocity, Multi-touch Attribution, MQL-to-SQL Conversion).
+
+Technical Skills Section Injection: Every missing tool, language, or platform identified in the scan must be added to the appropriate line in the Technical Skills section.
+
+Contextual Experience Weaving: Do not leave missing keywords solely in the skills section. Seamlessly weave each missing tool or methodology into relevant bullet points in the Professional Experience section using real contextual tasks.
+
+3. Bullet Point Enhancement & Quality Control:
+
+NEVER tack JD category titles or headers onto the ends of bullet points (e.g., DO NOT write "...supporting Marketing Operations Support" or "...enhancing Marketing Tech Stack Management").
+
+Weave action verbs, technical tools, and processes naturally into the body of every sentence.
+
+Maintain a strict Action Verb + Context + Technical Tool + Metric/Outcome structure for every bullet point.
+
+STEP 5: Rewrite the summary (4–5 sentences max) to directly reflect the target role's core responsibilities and exact title. No LaTeX symbols.
 
 Return ONE JSON object with exactly this schema:
 {{
