@@ -394,12 +394,16 @@ def tailor_resume(resume_text, job_description):
     STEP 3: 
     - DO NOT alter past or current employment job titles inside professional_experience. Only reflect the target position title inside the Professional Summary.
 
-    STEP 4: KEYWORD GAP AUDIT
-    Scan the JD against the master resume across 3 buckets:
-    - Platforms & Tools
-    - Languages & Scripting
-    - Methodologies & Processes
-    - Inject every missing tool and methodology into technical_skills. Reorder so tools mentioned in the JD appear FIRST.
+    step 4: Comprehensive Keyword Gap Audit & Integration:
+    Categorical Gap Scan: Perform an internal scan comparing the JD against the master resume across four distinct buckets:
+    Platforms & Tools: (e.g., Marketo, Databricks, Postman, Adobe Analytics, SFMC).
+    Languages & Scripting: (e.g., HTML, CSS, JavaScript, AMPScript, SQL, Python).
+    Methodologies & Processes: (e.g., QA Testing, Data Signal Activation, Lead Scoring, Campaign Lifecycle).
+    Domain Terminology: (e.g., Pipeline Velocity, Multi-touch Attribution, MQL-to-SQL Conversion).
+
+    Technical Skills Section Injection: Every missing tool, language, or platform identified in the scan must be added to the appropriate line in the Technical Skills section.
+    Contextual Experience Weaving: Do not leave missing keywords solely in the skills section. Seamlessly weave each missing tool or methodology into relevant bullet points in the Professional Experience section using real contextual tasks.
+
 
     STEP 5: PROFESSIONAL SUMMARY CUSTOMIZATION
     Rewrite summary (4–5 sentences max) to directly reflect target role title and core responsibilities. Strip out ALL LaTeX symbols.
