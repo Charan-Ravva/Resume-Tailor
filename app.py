@@ -484,7 +484,7 @@ def create_pdf(data):
     <head>
     <style>
         @page {{ size: letter; margin: 0.4in; }}
-        body {{ font-family: calibri; color: #111111; text-align: justify; line-height: 1.25; font-size: 9pt; }}
+        body {{ font-family: Helvetica, Arial, sans-serif; color: #111111; text-align: left; line-height: 1.25; font-size: 9pt; }}
         .name {{ text-align: center; font-size: 16pt; font-weight: bold; margin-bottom: 2px; }}
         .contact {{ text-align: center; font-size: 9.5pt; margin-bottom: 10px; color: #111111; }}
         .contact a {{ color: #0066CC; text-decoration: underline; }}
@@ -493,8 +493,8 @@ def create_pdf(data):
             border-bottom: 1px solid #222222; margin-top: 8px; margin-bottom: 4px;
             padding-bottom: 1px; page-break-after: avoid; -pdf-keep-with-next: true;
         }}
-        .summary {{ font-size: 9.5pt; text-align: justify; margin-bottom: 6px; }}
-        .job-block {{ margin-bottom: 6px; }}
+        .summary {{ font-size: 9.5pt; text-align: left; margin-bottom: 6px; }}
+        .job-block {{ margin-bottom: 4px; }}
     </style>
     </head>
     <body>
