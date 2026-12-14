@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import re
 from datetime import datetime, timezone
 
@@ -19,6 +20,9 @@ try:
 except ImportError:
     from duckduckgo_search import DDGS
 
+# Surfaces JobSpy's 429 / blocked errors in the Streamlit logs
+logging.basicConfig(level=logging.INFO)
+
 # --- CONFIGURATION ---
 GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
 
@@ -32,6 +36,14 @@ LOCAL_TZ = "America/New_York"
 STATUSES = ["Tailored", "Applied", "Interviewing", "Offer", "Rejected"]
 # Anything past "Tailored" means you actually submitted it
 APPLIED_STATUSES = ["Applied", "Interviewing", "Offer", "Rejected"]
+
+# Real ATS domains. Used to query one at a time and to reject non-ATS URLs.
+ATS_SITES = {
+    "Greenhouse": ["boards.greenhouse.io", "job-boards.greenhouse.io"],
+    "Lever": ["jobs.lever.co"],
+    "Ashby": ["jobs.ashbyhq.com"],
+    "Workday": ["myworkdayjobs.com"],
+}
 
 # --- SUPABASE CONFIGURATION ---
 SUPABASE_URL = st.secrets.get("SUPABASE_URL", "")
@@ -226,39 +238,51 @@ def prepare_dashboard_df(df):
 
 
 # --- SEARCH & DEDUPLICATION HELPERS ---
-def search_direct_ats(job_title, location="United States", max_results=20):
-    """Searches direct career portals (Greenhouse, Lever, Ashby, Workday) using DuckDuckGo."""
-    ats_query = f'("{job_title}") ("{location}") (site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com OR site:myworkdayjobs.com)'
+def search_direct_ats(
+    job_title, location="United States", max_results=20, hours_old=168
+):
+    """Searches real ATS portals one domain at a time via DuckDuckGo and
+    keeps only URLs that actually belong to those domains."""
+    timelimit = "d" if hours_old <= 24 else "w" if hours_old <= 168 else "m"
+    per_site = max(5, max_results // len(ATS_SITES))
 
     jobs = []
     try:
         with DDGS() as ddgs:
-            results = list(ddgs.text(ats_query, max_results=max_results))
-            for item in results:
-                url = item.get("href", "")
-                platform = "Career Portal"
-                if "greenhouse.io" in url:
-                    platform = "Greenhouse"
-                elif "lever.co" in url:
-                    platform = "Lever"
-                elif "ashbyhq.com" in url:
-                    platform = "Ashby"
-                elif "myworkdayjobs.com" in url:
-                    platform = "Workday"
+            for platform, domains in ATS_SITES.items():
+                for domain in domains:
+                    query = f"site:{domain} {job_title}"
+                    try:
+                        results = ddgs.text(
+                            query, max_results=per_site, timelimit=timelimit
+                        )
+                    except Exception:
+                        continue
 
-                jobs.append({
-                    "site": platform,
-                    "title": item.get("title", "").split(" - ")[0],
-                    "company": (
-                        item.get("title", "").split(" - ")[-1]
-                        if " - " in item.get("title", "")
-                        else "Direct Employer"
-                    ),
-                    "location": location,
-                    "job_url": url,
-                    "description": item.get("body", ""),
-                    "date_posted": "Recent",
-                })
+                    for item in results or []:
+                        url = item.get("href", "")
+                        # Drop anything that isn't a real ATS page
+                        if domain not in url:
+                            continue
+
+                        raw_title = item.get("title", "")
+                        title, company = raw_title, "Direct Employer"
+                        if " at " in raw_title:  # Greenhouse style
+                            title, company = raw_title.replace(
+                                "Job Application for ", ""
+                            ).rsplit(" at ", 1)
+                        elif " - " in raw_title:  # Lever / Ashby style
+                            company, title = raw_title.split(" - ", 1)
+
+                        jobs.append({
+                            "site": platform,
+                            "title": title.strip(),
+                            "company": company.strip(),
+                            "location": location,
+                            "job_url": url,
+                            "description": item.get("body", ""),
+                            "date_posted": "Recent",
+                        })
     except Exception as e:
         st.warning(f"Note on direct portal search: {e}")
 
@@ -281,6 +305,10 @@ def merge_and_deduplicate_jobs(df_list):
         return pd.DataFrame()
 
     combined_df = pd.concat(valid_dfs, ignore_index=True)
+
+    # JobSpy returns NaN for missing descriptions; keep them as clean strings
+    if "description" in combined_df.columns:
+        combined_df["description"] = combined_df["description"].fillna("")
 
     combined_df["dedup_key"] = (
         combined_df["company"].apply(normalize_text)
@@ -322,6 +350,8 @@ if "selected_location" not in st.session_state:
     st.session_state.selected_location = ""
 if "selected_job_url" not in st.session_state:
     st.session_state.selected_job_url = ""
+if "search_debug" not in st.session_state:
+    st.session_state.search_debug = ""
 
 
 # --- RESUME TAILOR HELPERS ---
@@ -432,12 +462,13 @@ def create_pdf(data):
         if linkedin_raw.startswith("http")
         else f"https://{linkedin_raw}"
     )
-    linkedin_html = f'<a href="{linkedin_url}">{linkedin_raw}</a>'
+    # Show a clean "LinkedIn" label instead of the full URL
+    linkedin_html = f'<a href="{linkedin_url}">LinkedIn</a>'
 
     skills_html = ""
     for category, skills in data.get("technical_skills", {}).items():
         skills_html += f"""
-        <p style="margin: 2px 0; font-size: 10pt;">
+        <p style="margin: 2px 0; font-size: 9.5pt;">
             <strong>{category}:</strong> {", ".join(skills)}
         </p>
         """
@@ -484,7 +515,7 @@ def create_pdf(data):
     <head>
     <style>
         @page {{ size: letter; margin: 0.4in; }}
-        body {{ font-family: Helvetica, Arial, sans-serif; color: #111111; text-align: left; line-height: 1.25; font-size: 9pt; }}
+        body {{ font-family: Helvetica, Arial, sans-serif; color: #111111; text-align: justify; line-height: 1.25; font-size: 9pt; }}
         .name {{ text-align: center; font-size: 16pt; font-weight: bold; margin-bottom: 2px; }}
         .contact {{ text-align: center; font-size: 9.5pt; margin-bottom: 10px; color: #111111; }}
         .contact a {{ color: #0066CC; text-decoration: underline; }}
@@ -493,8 +524,8 @@ def create_pdf(data):
             border-bottom: 1px solid #222222; margin-top: 8px; margin-bottom: 4px;
             padding-bottom: 1px; page-break-after: avoid; -pdf-keep-with-next: true;
         }}
-        .summary {{ font-size: 9.5pt; text-align: left; margin-bottom: 6px; }}
-        .job-block {{ margin-bottom: 4px; }}
+        .summary {{ font-size: 9.5pt; text-align: justify; margin-bottom: 6px; }}
+        .job-block {{ page-break-inside: avoid; margin-bottom: 6px; }}
     </style>
     </head>
     <body>
@@ -571,9 +602,21 @@ with tab1:
         include_direct_ats = st.checkbox(
             "Include Direct Portals (Greenhouse, Lever)", value=True
         )
+        fetch_li_desc = st.checkbox(
+            "Fetch full LinkedIn descriptions",
+            value=False,
+            help=(
+                "Slower and more likely to get blocked on cloud hosts."
+                " Leave off if LinkedIn returns nothing."
+            ),
+        )
 
     if st.button("Search Fresh Postings", type="primary"):
+        # Clear stale results so an empty search never shows an old table
+        st.session_state.pop("jobs_df", None)
+        st.session_state.search_debug = ""
         selected_hours = timeframe_map[selected_timeframe]
+        debug_lines = []
 
         with st.spinner(
             "Scraping live listings from the"
@@ -581,15 +624,20 @@ with tab1:
         ):
             try:
                 # 1. Scrape standard platforms using JobSpy
-                df_jobspy = scrape_jobs(
-                    site_name=boards,
-                    search_term=search_term,
-                    location=location,
-                    results_wanted=results_num,
-                    hours_old=selected_hours,
-                    country_indeed="USA",
-                    linkedin_fetch_description=True,
-                )
+                df_jobspy = pd.DataFrame()
+                if boards:
+                    df_jobspy = scrape_jobs(
+                        site_name=boards,
+                        search_term=search_term,
+                        location=location,
+                        results_wanted=results_num,
+                        hours_old=selected_hours,
+                        country_indeed="USA",
+                        linkedin_fetch_description=fetch_li_desc,
+                    )
+                    if df_jobspy is None:
+                        df_jobspy = pd.DataFrame()
+                debug_lines.append(f"JobSpy raw results: {len(df_jobspy)}")
 
                 # 2. Optionally scrape direct ATS portals
                 df_ats = pd.DataFrame()
@@ -598,10 +646,15 @@ with tab1:
                         job_title=search_term,
                         location=location,
                         max_results=results_num,
+                        hours_old=selected_hours,
+                    )
+                    debug_lines.append(
+                        f"Direct portal raw results: {len(df_ats)}"
                     )
 
                 # 3. Merge and deduplicate current search results
                 final_jobs_df = merge_and_deduplicate_jobs([df_ats, df_jobspy])
+                debug_lines.append(f"After dedupe: {len(final_jobs_df)}")
 
                 # 4. Filter out jobs already saved in Supabase tracker
                 tracked_apps = fetch_all_applications_supabase()
@@ -622,9 +675,14 @@ with tab1:
                         ~final_jobs_df["check_key"].isin(tracked_keys)
                     ]
                     final_jobs_df = final_jobs_df.drop(columns=["check_key"])
+                    debug_lines.append(
+                        f"After removing already-tracked: {len(final_jobs_df)}"
+                    )
 
                 if not final_jobs_df.empty:
-                    st.session_state.jobs_df = final_jobs_df
+                    st.session_state.jobs_df = final_jobs_df.reset_index(
+                        drop=True
+                    )
                     st.success(
                         f"Found {len(final_jobs_df)} fresh, un-tracked jobs!"
                     )
@@ -634,7 +692,13 @@ with tab1:
                         f" within the {selected_timeframe.lower()}."
                     )
             except Exception as err:
+                debug_lines.append(f"Scraper error: {err}")
                 st.error(f"Error executing scraper: {err}")
+
+        st.session_state.search_debug = " · ".join(debug_lines)
+
+    if st.session_state.search_debug:
+        st.caption(f"🛠️ {st.session_state.search_debug}")
 
     # Render results table
     if "jobs_df" in st.session_state and not st.session_state.jobs_df.empty:
