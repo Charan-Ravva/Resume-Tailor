@@ -345,31 +345,31 @@ def tailor_resume(resume_text, job_description):
     Optimize it against this Job Description:
     {job_description}
     CANDIDATE INFO:
-    - Name: Sri Charan Ravva
-    - Email: Sricharan.ravva07@gmail.com
-    - Phone: 616-439-0213
-    - Location: New York, USA
-    - LinkedIn: www.linkedin.com/in/charanravva
+- Name: Sri Charan Ravva
+- Email: Sricharan.ravva07@gmail.com
+- Phone: 616-439-0213
+- Location: New York, USA
+- LinkedIn: www.linkedin.com/in/charanravva
 
     STEP 1: TARGET FOCUS IDENTIFICATION
     Identify the 3 to 5 core themes or highest-priority keywords emphasized most in the JD.
 
     STEP 2: MANDATORY BULLET RESTRUCTURING & REWRITING (STRICT)
     For EACH position in professional_experience:
-    1. REORDER: Move or add bullet points that directly match the JD at the start. Generate 9 high-impact bullets for both roles.
-    2. WRITE NEW BULLETS: Generate 1 to 2 BRAND NEW bullet points explicitly describing accomplishment-driven tasks built around missing JD keywords.
-    3. NO TACKING ON / REWRITE ENTIRELY: Rewrite the entire sentence seamlessly around the accomplishment.
-    4. STRUCTURE RULE: Every single bullet point MUST strictly follow: 
+1. REORDER: Move or add bullet points that directly match the JD at the start. Generate 9 high-impact bullets for both roles.
+2. WRITE NEW BULLETS: Generate 1 to 2 BRAND NEW bullet points explicitly describing accomplishment-driven tasks built around missing JD keywords.
+3. NO TACKING ON / REWRITE ENTIRELY: Rewrite the entire sentence seamlessly around the accomplishment.
+4. STRUCTURE RULE: Every single bullet point MUST strictly follow: 
        [Strong Action Verb] + [Context & Business Task] + [Technical Tool Used] + [Quantifiable Business Outcome/Metric].
     STEP 3: 
-    - DO NOT alter past or current employment job titles inside professional_experience. Only reflect the target position title inside the Professional Summary.
+- DO NOT alter past or current employment job titles inside professional_experience. Only reflect the target position title inside the Professional Summary.
 
     STEP 4: KEYWORD GAP AUDIT
     Scan the JD against the master resume across 3 buckets:
-    - Platforms & Tools
-    - Languages & Scripting
-    - Methodologies & Processes
-    - Inject every missing tool and methodology into technical_skills. Reorder so tools mentioned in the JD appear FIRST.
+- Platforms & Tools
+- Languages & Scripting
+- Methodologies & Processes
+- Inject every missing tool and methodology into technical_skills. Reorder so tools mentioned in the JD appear FIRST.
 
     STEP 5: PROFESSIONAL SUMMARY CUSTOMIZATION
     Rewrite summary (4–5 sentences max) to directly reflect target role title and core responsibilities. Strip out ALL LaTeX symbols.
@@ -423,7 +423,7 @@ def tailor_resume(resume_text, job_description):
 
 
 def create_pdf(data):
-    """Compiles JSON data structure into formatted PDF file."""
+    """Compiles JSON data structure into formatted PDF file matching the Word resume layout."""
     linkedin_raw = data["contact"].get(
         "linkedin", "www.linkedin.com/in/charanravva"
     )
@@ -434,67 +434,113 @@ def create_pdf(data):
     )
     linkedin_html = f'<a href="{linkedin_url}">{linkedin_raw}</a>'
 
-    skills_html = ""
+    # 1. Technical Skills Block (bulleted lines matching Word layout)
+    skills_items = []
     for category, skills in data.get("technical_skills", {}).items():
-        skills_html += f"""
-        <p style="margin: 2px 0; font-size: 10pt;">
-            <strong>{category}:</strong> {", ".join(skills)}
-        </p>
-        """
+        skills_list = (
+            ", ".join(skills) if isinstance(skills, list) else str(skills)
+        )
+        skills_items.append(
+            f"<li style='margin-bottom: 2px; font-size: 10pt; line-height: 1.2;'>"
+            f"<strong>{category}:</strong> {skills_list}</li>"
+        )
+    skills_html = (
+        f"<ul style='margin-top: 2px; margin-bottom: 5px; padding-left: 16px;'>"
+        f"{''.join(skills_items)}</ul>"
+        if skills_items
+        else ""
+    )
 
+    # 2. Professional Experience Block
     experience_html = ""
     for job in data.get("professional_experience", []):
         bullets_html = "".join([
-            f"<li style='margin-bottom: 2px; font-size: 9.5pt;'>{b}</li>"
+            f"<li style='margin-bottom: 2px; font-size: 10pt; line-height: 1.2;'>{b}</li>"
             for b in job.get("bullets", [])
         ])
         experience_html += f"""
         <div class="job-block">
             <table style="width: 100%; margin-top: 4px; margin-bottom: 2px;" cellpadding="0" cellspacing="0">
                 <tr style="-pdf-keep-with-next: true;">
-                    <td style="font-weight: bold; font-size: 10pt; width: 60%;">{job.get('role')}, {job.get('company')}</td>
-                    <td style="text-align: right; font-style: italic; font-size: 10pt; width: 40%;">{job.get('date')} | {job.get('location')}</td>
+                    <td style="font-weight: bold; font-size: 10pt; width: 62%;">{job.get('role')}, {job.get('company')}</td>
+                    <td style="text-align: right; font-weight: bold; font-size: 10pt; width: 38%;">{job.get('date')} | {job.get('location')}</td>
                 </tr>
             </table>
-            <ul style="margin-top: 2px; margin-bottom: 6px; padding-left: 18px;">
+            <ul style="margin-top: 2px; margin-bottom: 5px; padding-left: 16px;">
                 {bullets_html}
             </ul>
         </div>
         """
 
+    # 3. Education Block
     education_html = ""
     for edu in data.get("education", []):
         education_html += f"""
         <div style="page-break-inside: avoid;">
-            <table style="width: 100%; margin-top: 4px;" cellpadding="0" cellspacing="0">
+            <table style="width: 100%; margin-top: 3px;" cellpadding="0" cellspacing="0">
                 <tr>
                     <td style="font-weight: bold; font-size: 10pt; width: 70%;">{edu.get('degree')}</td>
-                    <td style="text-align: right; font-style: italic; font-size: 10pt; width: 30%;">{edu.get('date')}</td>
+                    <td style="text-align: right; font-size: 10pt; width: 30%;">{edu.get('date')}</td>
                 </tr>
                 <tr>
-                    <td style="font-size: 10pt; font-style: italic;" colspan="2">{edu.get('school')}</td>
+                    <td style="font-size: 9.5pt; font-style: italic;" colspan="2">{edu.get('school')}</td>
                 </tr>
             </table>
         </div>
         """
 
+    # 4. HTML & CSS Template
     html_template = f"""
     <!DOCTYPE html>
     <html>
     <head>
     <style>
-        @page {{ size: letter; margin: 0.4in; }}
-        body {{ font-family: Helvetica, Arial, sans-serif; color: #111111; text-align: left; line-height: 1.25; font-size: 9pt; }}
-        .name {{ text-align: center; font-size: 16pt; font-weight: bold; margin-bottom: 2px; }}
-        .contact {{ text-align: center; font-size: 9.5pt; margin-bottom: 10px; color: #111111; }}
-        .contact a {{ color: #0066CC; text-decoration: underline; }}
-        .section-title {{
-            font-size: 11pt; font-weight: bold; text-transform: uppercase;
-            border-bottom: 1px solid #222222; margin-top: 8px; margin-bottom: 4px;
-            padding-bottom: 1px; page-break-after: avoid; -pdf-keep-with-next: true;
+        @page {{
+            size: letter;
+            margin: 0.4in;
         }}
-        .summary {{ font-size: 9.5pt; text-align: left; margin-bottom: 6px; }}
-        .job-block {{ margin-bottom: 4px; }}
+        body {{
+            font-family: Calibri, Helvetica, Arial, sans-serif;
+            color: #111111;
+            text-align: left;
+            line-height: 1.2;
+            font-size: 10pt;
+        }}
+        .name {{
+            text-align: center;
+            font-size: 15pt;
+            font-weight: bold;
+            margin-bottom: 2px;
+        }}
+        .contact {{
+            text-align: center;
+            font-size: 9.5pt;
+            margin-bottom: 8px;
+            color: #111111;
+        }}
+        .contact a {{
+            color: #0066CC;
+            text-decoration: underline;
+        }}
+        .section-title {{
+            font-size: 10.5pt;
+            font-weight: bold;
+            border-bottom: 1px solid #222222;
+            margin-top: 7px;
+            margin-bottom: 3px;
+            padding-bottom: 1px;
+            page-break-after: avoid;
+            -pdf-keep-with-next: true;
+        }}
+        .summary {{
+            font-size: 10pt;
+            text-align: left;
+            line-height: 1.2;
+            margin-bottom: 5px;
+        }}
+        .job-block {{
+            margin-bottom: 4px;
+        }}
     </style>
     </head>
     <body>
@@ -502,12 +548,16 @@ def create_pdf(data):
         <div class="contact">
             {data['contact'].get('email', '')} | {data['contact'].get('phone', '')} | {data['contact'].get('location', '')} | {linkedin_html}
         </div>
+        
         <div class="section-title">Summary</div>
         <div class="summary">{data.get('summary', '')}</div>
+        
         <div class="section-title">Technical Skills</div>
         {skills_html}
+        
         <div class="section-title">Professional Experience</div>
         {experience_html}
+        
         <div class="section-title">Education</div>
         {education_html}
     </body>
@@ -516,6 +566,7 @@ def create_pdf(data):
 
     result = io.BytesIO()
     pisa_status = pisa.CreatePDF(html_template, dest=result)
+
     if not pisa_status.err:
         result.seek(0)
         return result
