@@ -515,7 +515,7 @@ def create_pdf(data):
     <head>
     <style>
         @page {{ size: letter; margin: 0.4in; }}
-        body {{ font-family: Helvetica, Arial, sans-serif; color: #111111; text-align: justify; line-height: 1.25; font-size: 9pt; }}
+        body {{ font-family: Arial; color: #111111; text-align: justify; line-height: 1.25; font-size: 9pt; }}
         .name {{ text-align: center; font-size: 16pt; font-weight: bold; margin-bottom: 2px; }}
         .contact {{ text-align: center; font-size: 9.5pt; margin-bottom: 10px; color: #111111; }}
         .contact a {{ color: #0066CC; text-decoration: underline; }}
