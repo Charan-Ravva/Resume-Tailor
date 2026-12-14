@@ -394,7 +394,9 @@ def normalize_location_and_work_mode(
     return loc, work_mode
 
 
-def _parse_ats_title_and_company(raw_title: str, fallback_company: str = "Direct Employer") -> tuple[str, str]:
+def _parse_ats_title_and_company(
+    raw_title: str, fallback_company: str = "Direct Employer"
+) -> tuple[str, str]:
     """Extracts cleaner (title, company) pairs from ATS page titles."""
     cleaned = html.unescape(raw_title or "").strip()
     if not cleaned:
@@ -407,8 +409,10 @@ def _parse_ats_title_and_company(raw_title: str, fallback_company: str = "Direct
     if " - " in cleaned:
         parts = [p.strip() for p in cleaned.split(" - ") if p.strip()]
         if len(parts) >= 2:
-            # Greenhouse/Lever/Ashby titles often look like "Company - Role" or "Role - Company"
-            if parts[-1].lower() in {"greenhouse", "lever", "ashby", "workday"} and len(parts) >= 3:
+            if (
+                parts[-1].lower() in {"greenhouse", "lever", "ashby", "workday"}
+                and len(parts) >= 3
+            ):
                 return parts[0], parts[1]
             return parts[0], parts[-1]
     return cleaned, fallback_company
@@ -433,7 +437,9 @@ def _fetch_greenhouse_api_description(url: str, timeout: float = 4.0) -> str:
 
 def _fetch_lever_api_description(url: str, timeout: float = 4.0) -> str:
     """Attempts to pull full job description text from Lever's public postings API when possible."""
-    match = re.search(r"jobs\.lever\.co/([^/]+)/([a-f0-9-]+)", url, flags=re.IGNORECASE)
+    match = re.search(
+        r"jobs\.lever\.co/([^/]+)/([a-f0-9-]+)", url, flags=re.IGNORECASE
+    )
     if not match:
         return ""
     company_slug, posting_id = match.group(1), match.group(2)
@@ -443,8 +449,12 @@ def _fetch_lever_api_description(url: str, timeout: float = 4.0) -> str:
         if resp.status_code == 200:
             payload = resp.json()
             chunks = [
-                payload.get("descriptionPlain") or payload.get("description") or "",
-                payload.get("additionalPlain") or payload.get("additional") or "",
+                payload.get("descriptionPlain")
+                or payload.get("description")
+                or "",
+                payload.get("additionalPlain")
+                or payload.get("additional")
+                or "",
             ]
             for lst in payload.get("lists") or []:
                 if isinstance(lst, dict):
@@ -469,7 +479,9 @@ def search_direct_ats(
         return pd.DataFrame()
 
     timelimit = "d" if hours_old <= 24 else "w" if hours_old <= 168 else "m"
-    per_site = max(3, min(10, (max_results + len(ATS_SITES) - 1) // len(ATS_SITES)))
+    per_site = max(
+        3, min(10, (max_results + len(ATS_SITES) - 1) // len(ATS_SITES))
+    )
 
     jobs: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -487,11 +499,12 @@ def search_direct_ats(
                     results = []
                     try:
                         results = list(
-                            ddgs.text(query, max_results=per_site, timelimit=timelimit)
+                            ddgs.text(
+                                query, max_results=per_site, timelimit=timelimit
+                            )
                             or []
                         )
                     except Exception as domain_err:
-                        # Fallback to unquoted title query if quoted query returns nothing/errors
                         try:
                             fallback_q = f"site:{domain} {job_title}"
                             results = list(
@@ -526,14 +539,19 @@ def search_direct_ats(
                         )
                         snippet = clean_html_description(item.get("body", ""))
 
-                        # Enrich with full posting description when public APIs expose it
                         full_desc = ""
                         if platform == "Greenhouse":
-                            full_desc = _fetch_greenhouse_api_description(clean_url)
+                            full_desc = _fetch_greenhouse_api_description(
+                                clean_url
+                            )
                         elif platform == "Lever":
                             full_desc = _fetch_lever_api_description(clean_url)
 
-                        description = full_desc if len(full_desc) > len(snippet) else snippet
+                        description = (
+                            full_desc
+                            if len(full_desc) > len(snippet)
+                            else snippet
+                        )
                         norm_loc, work_mode = normalize_location_and_work_mode(
                             location, title=title, description=description
                         )
@@ -662,9 +680,9 @@ def merge_and_deduplicate_jobs(df_list: list[pd.DataFrame]) -> pd.DataFrame:
         norm_company[has_both] + "_" + norm_title[has_both]
     )
 
-    with_key = combined_df[combined_df["company_title_key"] != ""].drop_duplicates(
-        subset=["company_title_key"], keep="first"
-    )
+    with_key = combined_df[
+        combined_df["company_title_key"] != ""
+    ].drop_duplicates(subset=["company_title_key"], keep="first")
     without_key = combined_df[combined_df["company_title_key"] == ""]
 
     deduped_df = pd.concat([with_key, without_key], ignore_index=True)
@@ -674,7 +692,8 @@ def merge_and_deduplicate_jobs(df_list: list[pd.DataFrame]) -> pd.DataFrame:
         columns=["priority", "desc_len", "company_title_key"], errors="ignore"
     )
 
-    return deduped_df.reset_index(drop=True)
+    # Guarantee all expected columns exist and are cleanly normalized
+    return _enrich_and_normalize_df(deduped_df).reset_index(drop=True)
 
 
 def filter_scraped_jobs(
@@ -686,7 +705,7 @@ def filter_scraped_jobs(
     if df is None or df.empty:
         return pd.DataFrame()
 
-    filtered = df.copy()
+    filtered = _enrich_and_normalize_df(df)
     if remote_only:
         filtered = filtered[filtered["work_mode"] == "Remote"]
 
@@ -1014,7 +1033,9 @@ with tab1:
             ):
                 jobspy_frames: list[pd.DataFrame] = []
                 ats_frames: list[pd.DataFrame] = []
-                per_query_limit = max(10, (results_num + len(queries) - 1) // len(queries))
+                per_query_limit = max(
+                    10, (results_num + len(queries) - 1) // len(queries)
+                )
                 jobspy_errors: list[str] = []
 
                 for q_title in queries:
@@ -1029,7 +1050,10 @@ with tab1:
                                 country_indeed="USA",
                                 linkedin_fetch_description=fetch_li_desc,
                             )
-                            if isinstance(df_q, pd.DataFrame) and not df_q.empty:
+                            if (
+                                isinstance(df_q, pd.DataFrame)
+                                and not df_q.empty
+                            ):
                                 jobspy_frames.append(df_q)
                         except Exception as jb_err:
                             logger.warning(
@@ -1047,7 +1071,10 @@ with tab1:
                                 max_results=per_query_limit,
                                 hours_old=selected_hours,
                             )
-                            if isinstance(df_a, pd.DataFrame) and not df_a.empty:
+                            if (
+                                isinstance(df_a, pd.DataFrame)
+                                and not df_a.empty
+                            ):
                                 ats_frames.append(df_a)
                         except Exception as ats_err:
                             logger.warning(
@@ -1067,7 +1094,9 @@ with tab1:
                     else pd.DataFrame()
                 )
 
-                debug_lines.append(f"Queries ({len(queries)}): {', '.join(queries)}")
+                debug_lines.append(
+                    f"Queries ({len(queries)}): {', '.join(queries)}"
+                )
                 debug_lines.append(f"JobSpy raw: {len(df_jobspy)}")
                 if include_direct_ats:
                     debug_lines.append(f"Direct ATS raw: {len(df_ats)}")
@@ -1143,13 +1172,29 @@ with tab1:
     # Render cached results table with instant local filters
     if "jobs_df" in st.session_state and not st.session_state.jobs_df.empty:
         cached_df = st.session_state.jobs_df
+        display_cols = [
+            "site",
+            "title",
+            "company",
+            "location",
+            "work_mode",
+            "date_posted",
+            "job_url",
+        ]
+
+        if "work_mode" not in cached_df.columns:
+            st.session_state.pop("jobs_df", None)
+            st.rerun()
 
         fc1, fc2, fc3 = st.columns([2.5, 1.2, 0.8])
         with fc1:
             keyword_q = st.text_input(
                 "⚡ Instant filter (title, company, or description)",
                 key="scraper_keyword_filter",
-                placeholder="e.g., SQL, Tableau, experimentation, or comma-separated terms",
+                placeholder=(
+                    "e.g., SQL, Tableau, experimentation, or comma-separated"
+                    " terms"
+                ),
             )
         with fc2:
             remote_only = st.checkbox(
@@ -1169,6 +1214,10 @@ with tab1:
             remote_only=remote_only,
         )
 
+        for col in display_cols:
+            if col not in df.columns:
+                df[col] = "Unspecified" if col == "work_mode" else ""
+
         st.caption(
             f"Showing {len(df)} of {len(cached_df)} cached jobs · Click"
             " **Apply ↗️** to view the job, or click any row to select and"
@@ -1182,15 +1231,7 @@ with tab1:
             )
         else:
             event = st.dataframe(
-                df[[
-                    "site",
-                    "title",
-                    "company",
-                    "location",
-                    "work_mode",
-                    "date_posted",
-                    "job_url",
-                ]],
+                df[display_cols],
                 column_config={
                     "job_url": st.column_config.LinkColumn(
                         "Apply",
@@ -1219,7 +1260,8 @@ with tab1:
                 st.markdown("---")
                 st.markdown(
                     f"### Selected: **{selected_row['title']}** at"
-                    f" **{selected_row['company']}** ({selected_row['work_mode']})"
+                    f" **{selected_row['company']}**"
+                    f" ({selected_row['work_mode']})"
                 )
 
                 col_act1, col_act2 = st.columns([1, 2])
