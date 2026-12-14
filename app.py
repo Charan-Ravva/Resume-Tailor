@@ -525,9 +525,9 @@ def create_pdf(data):
             padding-bottom: 1px; page-break-after: avoid; -pdf-keep-with-next: true;
         }}
         .summary {{ font-size: 9.5pt; text-align: justify; margin-bottom: 6px; }}
-        .job-block {{ page-break-inside: avoid; margin-bottom: 6px; }}
+        .job-block {{margin-bottom: 6px; }}
     </style>
-    </head>
+    </heads
     <body>
         <div class="name">{data.get('name', 'Sri Charan Ravva')}</div>
         <div class="contact">
