@@ -500,7 +500,7 @@ def create_pdf(data):
             margin: 0.4in;
         }}
         body {{
-            font-family: Calibri, Helvetica, Arial, sans-serif;
+            font-family: Calibri;
             color: #111111;
             text-align: left;
             line-height: 1.2;
