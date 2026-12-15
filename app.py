@@ -1,3 +1,4 @@
+import inspect
 import io
 import json
 import logging
@@ -11,17 +12,26 @@ import PyPDF2
 import streamlit as st
 from google import genai
 from google.genai import types
-from jobspy import scrape_jobs
 from supabase import Client, create_client
 from xhtml2pdf import pisa
 
-# DuckDuckGo fallback import handling
+# Safe import for jobspy
+try:
+    from jobspy import scrape_jobs
+
+    JOBSPY_AVAILABLE = True
+except ImportError:
+    JOBSPY_AVAILABLE = False
+
+# Safe import for DuckDuckGo search fallback
 try:
     from ddgs import DDGS
 except ImportError:
-    from duckduckgo_search import DDGS
+    try:
+        from duckduckgo_search import DDGS
+    except ImportError:
+        DDGS = None
 
-# Surfaces JobSpy's 429 / blocked errors in the Streamlit logs
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -39,13 +49,11 @@ STATUSES = ["Tailored", "Applied", "Interviewing", "Offer", "Rejected"]
 # Anything past "Tailored" means you actually submitted it
 APPLIED_STATUSES = ["Applied", "Interviewing", "Offer", "Rejected"]
 
-# Direct search domains: major ATS portals plus public LinkedIn job pages
-DIRECT_SEARCH_SITES = {
+ATS_SITES = {
     "Greenhouse": ["boards.greenhouse.io", "job-boards.greenhouse.io"],
     "Lever": ["jobs.lever.co"],
     "Ashby": ["jobs.ashbyhq.com"],
     "Workday": ["myworkdayjobs.com"],
-    "LinkedIn Jobs": ["linkedin.com/jobs"],
 }
 
 PLATFORM_PRIORITY = {
@@ -53,10 +61,10 @@ PLATFORM_PRIORITY = {
     "Lever": 2,
     "Ashby": 3,
     "Workday": 4,
-    "indeed": 5,
-    "zip_recruiter": 6,
-    "glassdoor": 7,
-    "LinkedIn Jobs": 8,
+    "Career Portal": 5,
+    "indeed": 6,
+    "zip_recruiter": 7,
+    "glassdoor": 8,
     "linkedin": 9,
 }
 
@@ -273,31 +281,41 @@ def scrape_jobspy_multi(
     locations: list[str],
     boards: list[str],
     hours_old: int,
-    results_per_query: int = 30,
+    results_per_query: int = 25,
     fetch_li_desc: bool = False,
-    pause_seconds: float = 1.5,
+    pause_seconds: float = 1.2,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Runs JobSpy across multiple queries and locations so one query cap
-    does not bottleneck total results."""
+    """Runs JobSpy across multiple queries and locations with version-safe kwargs."""
     frames = []
     notes = []
 
+    if not JOBSPY_AVAILABLE:
+        return pd.DataFrame(), ["python-jobspy is not installed."]
     if not boards:
         return pd.DataFrame(), notes
+
+    sig = inspect.signature(scrape_jobs)
+    has_hours_old = "hours_old" in sig.parameters
+    has_li_desc = "linkedin_fetch_description" in sig.parameters
+    has_country_indeed = "country_indeed" in sig.parameters
 
     for q in queries:
         for loc in locations:
             try:
-                df = scrape_jobs(
-                    site_name=boards,
-                    search_term=q,
-                    location=loc,
-                    results_wanted=results_per_query,
-                    hours_old=hours_old,
-                    country_indeed="USA",
-                    linkedin_fetch_description=fetch_li_desc,
-                    verbose=1,
-                )
+                jobspy_args = {
+                    "site_name": boards,
+                    "search_term": q,
+                    "location": loc,
+                    "results_wanted": results_per_query,
+                }
+                if has_country_indeed:
+                    jobspy_args["country_indeed"] = "USA"
+                if has_hours_old:
+                    jobspy_args["hours_old"] = hours_old
+                if has_li_desc:
+                    jobspy_args["linkedin_fetch_description"] = fetch_li_desc
+
+                df = scrape_jobs(**jobspy_args)
                 if isinstance(df, pd.DataFrame) and not df.empty:
                     df = df.copy()
                     df["query_used"] = q
@@ -317,62 +335,68 @@ def scrape_jobspy_multi(
 def search_direct_ats_expanded(
     queries: list[str],
     locations: list[str],
-    max_per_domain: int = 10,
-    hours_old: int = 168,
-    pause_seconds: float = 1.2,
+    max_per_query: int = 20,
+    pause_seconds: float = 1.0,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Queries ATS and public LinkedIn job domains across role queries with
-    pacing and visible error reporting."""
-    timelimit = "d" if hours_old <= 24 else "w" if hours_old <= 168 else "m"
+    """Searches direct career portals (Greenhouse, Lever, Ashby, Workday) via DDGS
+    and keeps only URLs matching known ATS domains."""
+    if DDGS is None:
+        return pd.DataFrame(), ["DDGS package is not available."]
+
+    allowed_domains = [d for domains in ATS_SITES.values() for d in domains]
     jobs = []
     notes = []
 
     try:
         with DDGS() as ddgs:
             for q in queries:
-                loc_hint = locations[0] if locations else "United States"
-                for platform, domains in DIRECT_SEARCH_SITES.items():
-                    for domain in domains:
-                        query = f'site:{domain} "{q}"'
-                        try:
-                            results = ddgs.text(
-                                query,
-                                max_results=max_per_domain,
-                                timelimit=timelimit,
-                            )
-                        except Exception as exc:
-                            msg = f"Direct search ({platform}/{domain} - {q}): {exc}"
-                            logger.warning(msg)
-                            notes.append(msg)
+                for loc in locations:
+                    ats_query = (
+                        f'("{q}") ("{loc}") '
+                        f"(site:boards.greenhouse.io OR site:job-boards.greenhouse.io "
+                        f"OR site:jobs.lever.co OR site:jobs.ashbyhq.com OR site:myworkdayjobs.com)"
+                    )
+                    try:
+                        results = list(
+                            ddgs.text(ats_query, max_results=max_per_query)
+                        )
+                    except Exception as exc:
+                        msg = f"Direct ATS ({q} @ {loc}): {exc}"
+                        logger.warning(msg)
+                        notes.append(msg)
+                        continue
+
+                    for item in results:
+                        url = item.get("href", "") or ""
+                        if not any(dom in url for dom in allowed_domains):
                             continue
 
-                        for item in results or []:
-                            url = item.get("href", "") or ""
-                            if not url:
-                                continue
+                        platform = "Career Portal"
+                        for plat_name, dom_list in ATS_SITES.items():
+                            if any(d in url for d in dom_list):
+                                platform = plat_name
+                                break
 
-                            raw_title = item.get("title", "") or ""
-                            title, company = raw_title, "Direct Employer"
-                            if " at " in raw_title:
-                                title, company = raw_title.replace(
-                                    "Job Application for ", ""
-                                ).rsplit(" at ", 1)
-                            elif " - " in raw_title:
-                                parts = raw_title.split(" - ", 1)
-                                company, title = parts[0], parts[1]
+                        raw_title = item.get("title", "") or ""
+                        title = raw_title.split(" - ")[0].strip()
+                        company = (
+                            raw_title.split(" - ")[-1].strip()
+                            if " - " in raw_title
+                            else "Direct Employer"
+                        )
 
-                            jobs.append({
-                                "site": platform,
-                                "title": title.strip(),
-                                "company": company.strip(),
-                                "location": loc_hint,
-                                "job_url": url,
-                                "description": item.get("body", "") or "",
-                                "date_posted": "Recent",
-                                "query_used": q,
-                            })
+                        jobs.append({
+                            "site": platform,
+                            "title": title,
+                            "company": company,
+                            "location": loc,
+                            "job_url": url,
+                            "description": item.get("body", "") or "",
+                            "date_posted": "Recent",
+                            "query_used": q,
+                        })
 
-                        time.sleep(pause_seconds)
+                    time.sleep(pause_seconds)
     except Exception as exc:
         msg = f"DDGS session error: {exc}"
         logger.warning(msg)
@@ -382,7 +406,7 @@ def search_direct_ats_expanded(
 
 
 def merge_and_deduplicate_jobs(df_list):
-    """Combines DataFrames and deduplicates by normalized (company + title + location)."""
+    """Combines DataFrames and removes duplicate postings based on Company + Title + Location."""
     valid_dfs = [
         df for df in df_list if isinstance(df, pd.DataFrame) and not df.empty
     ]
@@ -453,8 +477,10 @@ def tailor_resume(resume_text, job_description):
     You are an expert technical recruiter. 
     Analyze this candidate's resume:
     {resume_text}
+    
     Optimize it against this Job Description:
     {job_description}
+    
     CANDIDATE INFO:
 - Name: Sri Charan Ravva
 - Email: Sricharan.ravva07@gmail.com
@@ -472,18 +498,16 @@ def tailor_resume(resume_text, job_description):
 3. NO TACKING ON / REWRITE ENTIRELY: Rewrite the entire sentence seamlessly around the accomplishment.
 4. STRUCTURE RULE: Every single bullet point MUST strictly follow: 
        [Strong Action Verb] + [Context & Business Task] + [Technical Tool Used] + [Quantifiable Business Outcome/Metric].
+       
     STEP 3: 
 - DO NOT alter past or current employment job titles inside professional_experience. Only reflect the target position title inside the Professional Summary.
 
-    step 4: Comprehensive Keyword Gap Audit & Integration:
-    Categorical Gap Scan: Perform an internal scan comparing the JD against the master resume across four distinct buckets:
-    Platforms & Tools: (e.g., Marketo, Databricks, Postman, Adobe Analytics, SFMC).
-    Languages & Scripting: (e.g., HTML, CSS, JavaScript, AMPScript, SQL, Python).
-    Methodologies & Processes: (e.g., QA Testing, Data Signal Activation, Lead Scoring, Campaign Lifecycle).
-    Domain Terminology: (e.g., Pipeline Velocity, Multi-touch Attribution, MQL-to-SQL Conversion).
-
-    Technical Skills Section Injection: Every missing tool, language, or platform identified in the scan must be added to the appropriate line in the Technical Skills section.
-    Contextual Experience Weaving: Do not leave missing keywords solely in the skills section. Seamlessly weave each missing tool or methodology into relevant bullet points in the Professional Experience section using real contextual tasks.
+    STEP 4: KEYWORD GAP AUDIT
+    Scan the JD against the master resume across 3 buckets:
+- Platforms & Tools
+- Languages & Scripting
+- Methodologies & Processes
+- Inject every missing tool and methodology into technical_skills. Reorder so tools mentioned in the JD appear FIRST.
 
     STEP 5: PROFESSIONAL SUMMARY CUSTOMIZATION
     Rewrite summary (4–5 sentences max) to directly reflect target role title and core responsibilities. Strip out ALL LaTeX symbols.
@@ -544,12 +568,12 @@ def create_pdf(data):
         if linkedin_raw.startswith("http")
         else f"https://{linkedin_raw}"
     )
-    linkedin_html = f'<a href="{linkedin_url}">LinkedIn</a>'
+    linkedin_html = f'<a href="{linkedin_url}">{linkedin_raw}</a>'
 
     skills_html = ""
     for category, skills in data.get("technical_skills", {}).items():
         skills_html += f"""
-        <p style="margin: 2px 0; font-size: 9.5pt;">
+        <p style="margin: 2px 0; font-size: 10pt;">
             <strong>{category}:</strong> {", ".join(skills)}
         </p>
         """
@@ -596,7 +620,7 @@ def create_pdf(data):
     <head>
     <style>
         @page {{ size: letter; margin: 0.4in; }}
-        body {{ font-family: Arial; color: #111111; text-align: justify; line-height: 1.25; font-size: 9pt; }}
+        body {{ font-family: calibri; color: #111111; text-align: justify; line-height: 1.25; font-size: 9pt; }}
         .name {{ text-align: center; font-size: 16pt; font-weight: bold; margin-bottom: 2px; }}
         .contact {{ text-align: center; font-size: 9.5pt; margin-bottom: 10px; color: #111111; }}
         .contact a {{ color: #0066CC; text-decoration: underline; }}
@@ -606,7 +630,7 @@ def create_pdf(data):
             padding-bottom: 1px; page-break-after: avoid; -pdf-keep-with-next: true;
         }}
         .summary {{ font-size: 9.5pt; text-align: justify; margin-bottom: 6px; }}
-        .job-block {{ margin-bottom: 6px; }}
+        .job-block {{ page-break-inside: avoid; margin-bottom: 6px; }}
     </style>
     </head>
     <body>
@@ -676,10 +700,10 @@ with tab1:
         )
     with col_d:
         results_num = st.number_input(
-            "Per Query", min_value=10, max_value=100, value=30
+            "Max Results", min_value=10, max_value=100, value=25
         )
 
-    col_s1, col_s2, col_s3 = st.columns([2.5, 1.2, 1.3])
+    col_s1, col_s2, col_s3 = st.columns([2.5, 1.3, 1.2])
     with col_s1:
         boards = st.multiselect(
             "Target Platforms",
@@ -687,7 +711,9 @@ with tab1:
             default=["indeed", "zip_recruiter"],
         )
     with col_s2:
-        include_direct_ats = st.checkbox("Direct & LinkedIn Jobs", value=True)
+        include_direct_ats = st.checkbox(
+            "Include Direct Portals (Greenhouse, Lever)", value=True
+        )
     with col_s3:
         hide_tracked = st.checkbox("Hide Tracked", value=True)
 
@@ -716,31 +742,36 @@ with tab1:
             " location(s)..."
         ):
             try:
-                # 1. Scrape standard platforms using JobSpy
-                df_jobspy, js_notes = scrape_jobspy_multi(
-                    queries=queries,
-                    locations=locations,
-                    boards=boards,
-                    hours_old=selected_hours,
-                    results_per_query=int(results_num),
-                    fetch_li_desc=fetch_li_desc,
-                )
-                all_notes.extend(js_notes)
+                # 1. Scrape standard platforms using JobSpy if installed
+                df_jobspy = pd.DataFrame()
+                if JOBSPY_AVAILABLE:
+                    df_jobspy, js_notes = scrape_jobspy_multi(
+                        queries=queries,
+                        locations=locations,
+                        boards=boards,
+                        hours_old=selected_hours,
+                        results_per_query=int(results_num),
+                        fetch_li_desc=fetch_li_desc,
+                    )
+                    all_notes.extend(js_notes)
+                else:
+                    st.error(
+                        "The `python-jobspy` package is not installed. Run `pip"
+                        " install python-jobspy` or add it to"
+                        " `requirements.txt`."
+                    )
                 debug_lines.append(f"JobSpy raw results: {len(df_jobspy)}")
 
-                # 2. Optionally scrape direct ATS & public LinkedIn job pages
+                # 2. Scrape direct ATS portals
                 df_ats = pd.DataFrame()
                 if include_direct_ats:
                     df_ats, ats_notes = search_direct_ats_expanded(
                         queries=queries,
                         locations=locations,
-                        max_per_domain=10,
-                        hours_old=selected_hours,
+                        max_per_query=int(results_num),
                     )
                     all_notes.extend(ats_notes)
-                    debug_lines.append(
-                        f"Direct/LI raw results: {len(df_ats)}"
-                    )
+                debug_lines.append(f"Direct ATS raw results: {len(df_ats)}")
 
                 # 3. Merge and deduplicate current search results
                 final_jobs_df = merge_and_deduplicate_jobs([df_ats, df_jobspy])
@@ -777,11 +808,11 @@ with tab1:
                         drop=True
                     )
                     st.success(
-                        f"Found {len(final_jobs_df)} fresh job postings!"
+                        f"Found {len(final_jobs_df)} fresh, un-tracked jobs!"
                     )
                 else:
                     st.warning(
-                        "No new jobs found matching your criteria"
+                        "No new untracked jobs found matching your criteria"
                         f" within the {selected_timeframe.lower()}."
                     )
             except Exception as err:
@@ -977,12 +1008,14 @@ with tab2:
                             f"Sri_charan_ravva_{clean_company}.pdf"
                         )
 
+                        # Retrieve or fallback title for database storing
                         stored_title = (
                             st.session_state.get("selected_title")
                             or "Target Role"
                         )
                         job_id = f"{clean_company}_{re.sub(r'[^a-zA-Z0-9]', '_', stored_title.lower())}"
 
+                        # Save record and upload PDF to Supabase
                         save_success = save_application_supabase(
                             job_id=job_id,
                             company=company_name or "Target Company",
