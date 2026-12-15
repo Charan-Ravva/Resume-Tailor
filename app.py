@@ -2,6 +2,7 @@ import io
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 
 import altair as alt
@@ -22,6 +23,7 @@ except ImportError:
 
 # Surfaces JobSpy's 429 / blocked errors in the Streamlit logs
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 # --- CONFIGURATION ---
 GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
@@ -37,12 +39,25 @@ STATUSES = ["Tailored", "Applied", "Interviewing", "Offer", "Rejected"]
 # Anything past "Tailored" means you actually submitted it
 APPLIED_STATUSES = ["Applied", "Interviewing", "Offer", "Rejected"]
 
-# Real ATS domains. Used to query one at a time and to reject non-ATS URLs.
-ATS_SITES = {
+# Direct search domains: major ATS portals plus public LinkedIn job pages
+DIRECT_SEARCH_SITES = {
     "Greenhouse": ["boards.greenhouse.io", "job-boards.greenhouse.io"],
     "Lever": ["jobs.lever.co"],
     "Ashby": ["jobs.ashbyhq.com"],
     "Workday": ["myworkdayjobs.com"],
+    "LinkedIn Jobs": ["linkedin.com/jobs"],
+}
+
+PLATFORM_PRIORITY = {
+    "Greenhouse": 1,
+    "Lever": 2,
+    "Ashby": 3,
+    "Workday": 4,
+    "indeed": 5,
+    "zip_recruiter": 6,
+    "glassdoor": 7,
+    "LinkedIn Jobs": 8,
+    "linkedin": 9,
 }
 
 # --- SUPABASE CONFIGURATION ---
@@ -51,7 +66,7 @@ SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", "")
 
 
 @st.cache_resource
-def get_supabase_client() -> Client:
+def get_supabase_client() -> Client | None:
     """Initializes and caches the Supabase client connection."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return None
@@ -238,57 +253,6 @@ def prepare_dashboard_df(df):
 
 
 # --- SEARCH & DEDUPLICATION HELPERS ---
-def search_direct_ats(
-    job_title, location="United States", max_results=20, hours_old=168
-):
-    """Searches real ATS portals one domain at a time via DuckDuckGo and
-    keeps only URLs that actually belong to those domains."""
-    timelimit = "d" if hours_old <= 24 else "w" if hours_old <= 168 else "m"
-    per_site = max(5, max_results // len(ATS_SITES))
-
-    jobs = []
-    try:
-        with DDGS() as ddgs:
-            for platform, domains in ATS_SITES.items():
-                for domain in domains:
-                    query = f"site:{domain} {job_title}"
-                    try:
-                        results = ddgs.text(
-                            query, max_results=per_site, timelimit=timelimit
-                        )
-                    except Exception:
-                        continue
-
-                    for item in results or []:
-                        url = item.get("href", "")
-                        # Drop anything that isn't a real ATS page
-                        if domain not in url:
-                            continue
-
-                        raw_title = item.get("title", "")
-                        title, company = raw_title, "Direct Employer"
-                        if " at " in raw_title:  # Greenhouse style
-                            title, company = raw_title.replace(
-                                "Job Application for ", ""
-                            ).rsplit(" at ", 1)
-                        elif " - " in raw_title:  # Lever / Ashby style
-                            company, title = raw_title.split(" - ", 1)
-
-                        jobs.append({
-                            "site": platform,
-                            "title": title.strip(),
-                            "company": company.strip(),
-                            "location": location,
-                            "job_url": url,
-                            "description": item.get("body", ""),
-                            "date_posted": "Recent",
-                        })
-    except Exception as e:
-        st.warning(f"Note on direct portal search: {e}")
-
-    return pd.DataFrame(jobs)
-
-
 def normalize_text(text):
     """Normalizes strings for duplicate matching."""
     if not isinstance(text, str):
@@ -296,8 +260,129 @@ def normalize_text(text):
     return re.sub(r"[^a-zA-Z0-9]", "", text.lower())
 
 
+def parse_csv_terms(raw_text: str, fallback: list[str]) -> list[str]:
+    """Splits comma-separated input into clean non-empty terms."""
+    if not raw_text or not raw_text.strip():
+        return fallback
+    items = [part.strip() for part in raw_text.split(",") if part.strip()]
+    return items or fallback
+
+
+def scrape_jobspy_multi(
+    queries: list[str],
+    locations: list[str],
+    boards: list[str],
+    hours_old: int,
+    results_per_query: int = 30,
+    fetch_li_desc: bool = False,
+    pause_seconds: float = 1.5,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Runs JobSpy across multiple queries and locations so one query cap
+    does not bottleneck total results."""
+    frames = []
+    notes = []
+
+    if not boards:
+        return pd.DataFrame(), notes
+
+    for q in queries:
+        for loc in locations:
+            try:
+                df = scrape_jobs(
+                    site_name=boards,
+                    search_term=q,
+                    location=loc,
+                    results_wanted=results_per_query,
+                    hours_old=hours_old,
+                    country_indeed="USA",
+                    linkedin_fetch_description=fetch_li_desc,
+                    verbose=1,
+                )
+                if isinstance(df, pd.DataFrame) and not df.empty:
+                    df = df.copy()
+                    df["query_used"] = q
+                    frames.append(df)
+            except Exception as exc:
+                msg = f"JobSpy ({q} @ {loc}): {exc}"
+                logger.warning(msg)
+                notes.append(msg)
+            time.sleep(pause_seconds)
+
+    if not frames:
+        return pd.DataFrame(), notes
+
+    return pd.concat(frames, ignore_index=True), notes
+
+
+def search_direct_ats_expanded(
+    queries: list[str],
+    locations: list[str],
+    max_per_domain: int = 10,
+    hours_old: int = 168,
+    pause_seconds: float = 1.2,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Queries ATS and public LinkedIn job domains across role queries with
+    pacing and visible error reporting."""
+    timelimit = "d" if hours_old <= 24 else "w" if hours_old <= 168 else "m"
+    jobs = []
+    notes = []
+
+    try:
+        with DDGS() as ddgs:
+            for q in queries:
+                loc_hint = locations[0] if locations else "United States"
+                for platform, domains in DIRECT_SEARCH_SITES.items():
+                    for domain in domains:
+                        query = f'site:{domain} "{q}"'
+                        try:
+                            results = ddgs.text(
+                                query,
+                                max_results=max_per_domain,
+                                timelimit=timelimit,
+                            )
+                        except Exception as exc:
+                            msg = f"Direct search ({platform}/{domain} - {q}): {exc}"
+                            logger.warning(msg)
+                            notes.append(msg)
+                            continue
+
+                        for item in results or []:
+                            url = item.get("href", "") or ""
+                            if not url:
+                                continue
+
+                            raw_title = item.get("title", "") or ""
+                            title, company = raw_title, "Direct Employer"
+                            if " at " in raw_title:
+                                title, company = raw_title.replace(
+                                    "Job Application for ", ""
+                                ).rsplit(" at ", 1)
+                            elif " - " in raw_title:
+                                parts = raw_title.split(" - ", 1)
+                                company, title = parts[0], parts[1]
+
+                            jobs.append({
+                                "site": platform,
+                                "title": title.strip(),
+                                "company": company.strip(),
+                                "location": loc_hint,
+                                "job_url": url,
+                                "description": item.get("body", "") or "",
+                                "date_posted": "Recent",
+                                "query_used": q,
+                            })
+
+                        time.sleep(pause_seconds)
+    except Exception as exc:
+        msg = f"DDGS session error: {exc}"
+        logger.warning(msg)
+        notes.append(msg)
+
+    return pd.DataFrame(jobs), notes
+
+
 def merge_and_deduplicate_jobs(df_list):
-    """Combines DataFrames and removes duplicate postings based on Company + Title."""
+    """Combines DataFrames and deduplicates by normalized (company + title + location)."""
     valid_dfs = [
         df for df in df_list if isinstance(df, pd.DataFrame) and not df.empty
     ]
@@ -306,28 +391,22 @@ def merge_and_deduplicate_jobs(df_list):
 
     combined_df = pd.concat(valid_dfs, ignore_index=True)
 
-    # JobSpy returns NaN for missing descriptions; keep them as clean strings
-    if "description" in combined_df.columns:
-        combined_df["description"] = combined_df["description"].fillna("")
+    for col in ["company", "title", "location", "job_url", "description"]:
+        if col not in combined_df.columns:
+            combined_df[col] = ""
+        else:
+            combined_df[col] = combined_df[col].fillna("")
 
     combined_df["dedup_key"] = (
         combined_df["company"].apply(normalize_text)
         + "_"
         + combined_df["title"].apply(normalize_text)
+        + "_"
+        + combined_df["location"].apply(normalize_text)
     )
 
-    platform_priority = {
-        "Greenhouse": 1,
-        "Lever": 2,
-        "Ashby": 3,
-        "Workday": 4,
-        "linkedin": 5,
-        "indeed": 6,
-        "zip_recruiter": 7,
-        "glassdoor": 8,
-    }
     combined_df["priority"] = combined_df["site"].map(
-        lambda x: platform_priority.get(x, 99)
+        lambda x: PLATFORM_PRIORITY.get(x, 99)
     )
 
     combined_df = combined_df.sort_values(by="priority")
@@ -352,6 +431,8 @@ if "selected_job_url" not in st.session_state:
     st.session_state.selected_job_url = ""
 if "search_debug" not in st.session_state:
     st.session_state.search_debug = ""
+if "scraper_notes" not in st.session_state:
+    st.session_state.scraper_notes = []
 
 
 # --- RESUME TAILOR HELPERS ---
@@ -375,24 +456,24 @@ def tailor_resume(resume_text, job_description):
     Optimize it against this Job Description:
     {job_description}
     CANDIDATE INFO:
-    - Name: Sri Charan Ravva
-    - Email: Sricharan.ravva07@gmail.com
-    - Phone: 616-439-0213
-    - Location: New York, USA
-    - LinkedIn: www.linkedin.com/in/charanravva
+- Name: Sri Charan Ravva
+- Email: Sricharan.ravva07@gmail.com
+- Phone: 616-439-0213
+- Location: New York, USA
+- LinkedIn: www.linkedin.com/in/charanravva
 
     STEP 1: TARGET FOCUS IDENTIFICATION
     Identify the 3 to 5 core themes or highest-priority keywords emphasized most in the JD.
 
     STEP 2: MANDATORY BULLET RESTRUCTURING & REWRITING (STRICT)
     For EACH position in professional_experience:
-    1. REORDER: Move or add bullet points that directly match the JD at the start. Generate 9 high-impact bullets for both roles.
-    2. WRITE NEW BULLETS: Generate 1 to 2 BRAND NEW bullet points explicitly describing accomplishment-driven tasks built around missing JD keywords.
-    3. NO TACKING ON / REWRITE ENTIRELY: Rewrite the entire sentence seamlessly around the accomplishment.
-    4. STRUCTURE RULE: Every single bullet point MUST strictly follow: 
+1. REORDER: Move or add bullet points that directly match the JD at the start. Generate 9 high-impact bullets for both roles.
+2. WRITE NEW BULLETS: Generate 1 to 2 BRAND NEW bullet points explicitly describing accomplishment-driven tasks built around missing JD keywords.
+3. NO TACKING ON / REWRITE ENTIRELY: Rewrite the entire sentence seamlessly around the accomplishment.
+4. STRUCTURE RULE: Every single bullet point MUST strictly follow: 
        [Strong Action Verb] + [Context & Business Task] + [Technical Tool Used] + [Quantifiable Business Outcome/Metric].
     STEP 3: 
-    - DO NOT alter past or current employment job titles inside professional_experience. Only reflect the target position title inside the Professional Summary.
+- DO NOT alter past or current employment job titles inside professional_experience. Only reflect the target position title inside the Professional Summary.
 
     step 4: Comprehensive Keyword Gap Audit & Integration:
     Categorical Gap Scan: Perform an internal scan comparing the JD against the master resume across four distinct buckets:
@@ -403,7 +484,6 @@ def tailor_resume(resume_text, job_description):
 
     Technical Skills Section Injection: Every missing tool, language, or platform identified in the scan must be added to the appropriate line in the Technical Skills section.
     Contextual Experience Weaving: Do not leave missing keywords solely in the skills section. Seamlessly weave each missing tool or methodology into relevant bullet points in the Professional Experience section using real contextual tasks.
-
 
     STEP 5: PROFESSIONAL SUMMARY CUSTOMIZATION
     Rewrite summary (4–5 sentences max) to directly reflect target role title and core responsibilities. Strip out ALL LaTeX symbols.
@@ -443,14 +523,12 @@ def tailor_resume(resume_text, job_description):
         ),
     )
 
-    # Safety blocks or empty candidates can return None for response.text
     if not response.text:
         raise ValueError(
             "Gemini returned an empty response. Try again or shorten the"
             " job description."
         )
 
-    # Defensively strip markdown code fences in case the model adds them
     raw = response.text.strip()
     raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
     return json.loads(raw)
@@ -466,7 +544,6 @@ def create_pdf(data):
         if linkedin_raw.startswith("http")
         else f"https://{linkedin_raw}"
     )
-    # Show a clean "LinkedIn" label instead of the full URL
     linkedin_html = f'<a href="{linkedin_url}">LinkedIn</a>'
 
     skills_html = ""
@@ -529,9 +606,9 @@ def create_pdf(data):
             padding-bottom: 1px; page-break-after: avoid; -pdf-keep-with-next: true;
         }}
         .summary {{ font-size: 9.5pt; text-align: justify; margin-bottom: 6px; }}
-        .job-block {{margin-bottom: 6px; }}
+        .job-block {{ margin-bottom: 6px; }}
     </style>
-    </heads
+    </head>
     <body>
         <div class="name">{data.get('name', 'Sri Charan Ravva')}</div>
         <div class="contact">
@@ -579,120 +656,132 @@ with tab1:
         "Last 1 Month": 720,
     }
 
-    col_a, col_b, col_c, col_d = st.columns([2, 1.5, 1.5, 1])
+    col_a, col_b, col_c, col_d = st.columns([2.2, 1.6, 1.2, 1])
     with col_a:
-        search_term = st.text_input(
-            "Job Title Query", value="Marketing Analyst"
+        queries_input = st.text_input(
+            "Job Titles (comma-separated)",
+            value=(
+                "Marketing Analyst, Marketing Data Analyst, Business"
+                " Intelligence Analyst"
+            ),
         )
     with col_b:
-        location = st.text_input("Location", value="United States")
+        locations_input = st.text_input(
+            "Locations (comma-separated)",
+            value="United States, New York, NY",
+        )
     with col_c:
         selected_timeframe = st.selectbox(
-            "Date Posted", options=list(timeframe_map.keys()), index=0
+            "Date Posted", options=list(timeframe_map.keys()), index=2
         )
     with col_d:
         results_num = st.number_input(
-            "Max Results", min_value=10, max_value=100, value=25
+            "Per Query", min_value=10, max_value=100, value=30
         )
 
-    col_s1, col_s2 = st.columns([3, 1])
+    col_s1, col_s2, col_s3 = st.columns([2.5, 1.2, 1.3])
     with col_s1:
         boards = st.multiselect(
             "Target Platforms",
-            ["linkedin", "indeed", "zip_recruiter", "glassdoor"],
-            default=["linkedin", "indeed"],
+            ["indeed", "zip_recruiter", "glassdoor", "linkedin"],
+            default=["indeed", "zip_recruiter"],
         )
     with col_s2:
-        include_direct_ats = st.checkbox(
-            "Include Direct Portals (Greenhouse, Lever)", value=True
-        )
-        fetch_li_desc = st.checkbox(
-            "Fetch full LinkedIn descriptions",
-            value=False,
-            help=(
-                "Slower and more likely to get blocked on cloud hosts."
-                " Leave off if LinkedIn returns nothing."
-            ),
-        )
+        include_direct_ats = st.checkbox("Direct & LinkedIn Jobs", value=True)
+    with col_s3:
+        hide_tracked = st.checkbox("Hide Tracked", value=True)
+
+    fetch_li_desc = st.checkbox(
+        "Fetch full LinkedIn descriptions",
+        value=False,
+        help=(
+            "Slower and more likely to get blocked on cloud hosts."
+            " Leave off if LinkedIn returns nothing."
+        ),
+    )
 
     if st.button("Search Fresh Postings", type="primary"):
-        # Clear stale results so an empty search never shows an old table
         st.session_state.pop("jobs_df", None)
         st.session_state.search_debug = ""
+        st.session_state.scraper_notes = []
+
+        queries = parse_csv_terms(queries_input, ["Marketing Analyst"])
+        locations = parse_csv_terms(locations_input, ["United States"])
         selected_hours = timeframe_map[selected_timeframe]
         debug_lines = []
+        all_notes = []
 
         with st.spinner(
-            "Scraping live listings from the"
-            f" {selected_timeframe.lower()}..."
+            f"Searching {len(queries)} title(s) across {len(locations)}"
+            " location(s)..."
         ):
             try:
                 # 1. Scrape standard platforms using JobSpy
-                df_jobspy = pd.DataFrame()
-                if boards:
-                    df_jobspy = scrape_jobs(
-                        site_name=boards,
-                        search_term=search_term,
-                        location=location,
-                        results_wanted=results_num,
-                        hours_old=selected_hours,
-                        country_indeed="USA",
-                        linkedin_fetch_description=fetch_li_desc,
-                    )
-                    if df_jobspy is None:
-                        df_jobspy = pd.DataFrame()
+                df_jobspy, js_notes = scrape_jobspy_multi(
+                    queries=queries,
+                    locations=locations,
+                    boards=boards,
+                    hours_old=selected_hours,
+                    results_per_query=int(results_num),
+                    fetch_li_desc=fetch_li_desc,
+                )
+                all_notes.extend(js_notes)
                 debug_lines.append(f"JobSpy raw results: {len(df_jobspy)}")
 
-                # 2. Optionally scrape direct ATS portals
+                # 2. Optionally scrape direct ATS & public LinkedIn job pages
                 df_ats = pd.DataFrame()
                 if include_direct_ats:
-                    df_ats = search_direct_ats(
-                        job_title=search_term,
-                        location=location,
-                        max_results=results_num,
+                    df_ats, ats_notes = search_direct_ats_expanded(
+                        queries=queries,
+                        locations=locations,
+                        max_per_domain=10,
                         hours_old=selected_hours,
                     )
+                    all_notes.extend(ats_notes)
                     debug_lines.append(
-                        f"Direct portal raw results: {len(df_ats)}"
+                        f"Direct/LI raw results: {len(df_ats)}"
                     )
 
                 # 3. Merge and deduplicate current search results
                 final_jobs_df = merge_and_deduplicate_jobs([df_ats, df_jobspy])
                 debug_lines.append(f"After dedupe: {len(final_jobs_df)}")
 
-                # 4. Filter out jobs already saved in Supabase tracker
-                tracked_apps = fetch_all_applications_supabase()
-                if not tracked_apps.empty and not final_jobs_df.empty:
-                    tracked_keys = set(
-                        tracked_apps["company"].apply(normalize_text)
-                        + "_"
-                        + tracked_apps["title"].apply(normalize_text)
-                    )
+                # 4. Optionally filter out jobs already saved in Supabase tracker
+                if hide_tracked and not final_jobs_df.empty:
+                    tracked_apps = fetch_all_applications_supabase()
+                    if not tracked_apps.empty:
+                        tracked_keys = set(
+                            tracked_apps["company"].apply(normalize_text)
+                            + "_"
+                            + tracked_apps["title"].apply(normalize_text)
+                        )
 
-                    final_jobs_df["check_key"] = (
-                        final_jobs_df["company"].apply(normalize_text)
-                        + "_"
-                        + final_jobs_df["title"].apply(normalize_text)
-                    )
+                        final_jobs_df["check_key"] = (
+                            final_jobs_df["company"].apply(normalize_text)
+                            + "_"
+                            + final_jobs_df["title"].apply(normalize_text)
+                        )
 
-                    final_jobs_df = final_jobs_df[
-                        ~final_jobs_df["check_key"].isin(tracked_keys)
-                    ]
-                    final_jobs_df = final_jobs_df.drop(columns=["check_key"])
-                    debug_lines.append(
-                        f"After removing already-tracked: {len(final_jobs_df)}"
-                    )
+                        final_jobs_df = final_jobs_df[
+                            ~final_jobs_df["check_key"].isin(tracked_keys)
+                        ]
+                        final_jobs_df = final_jobs_df.drop(
+                            columns=["check_key"]
+                        )
+                        debug_lines.append(
+                            f"After removing already-tracked: {len(final_jobs_df)}"
+                        )
 
                 if not final_jobs_df.empty:
                     st.session_state.jobs_df = final_jobs_df.reset_index(
                         drop=True
                     )
                     st.success(
-                        f"Found {len(final_jobs_df)} fresh, un-tracked jobs!"
+                        f"Found {len(final_jobs_df)} fresh job postings!"
                     )
                 else:
                     st.warning(
-                        "No new untracked jobs found matching your criteria"
+                        "No new jobs found matching your criteria"
                         f" within the {selected_timeframe.lower()}."
                     )
             except Exception as err:
@@ -700,9 +789,15 @@ with tab1:
                 st.error(f"Error executing scraper: {err}")
 
         st.session_state.search_debug = " · ".join(debug_lines)
+        st.session_state.scraper_notes = all_notes
 
     if st.session_state.search_debug:
         st.caption(f"🛠️ {st.session_state.search_debug}")
+
+    if st.session_state.scraper_notes:
+        with st.expander("⚠️ Scraper Warnings / Rate-Limit Notes"):
+            for note in st.session_state.scraper_notes:
+                st.write(f"- {note}")
 
     # Render results table
     if "jobs_df" in st.session_state and not st.session_state.jobs_df.empty:
@@ -882,14 +977,12 @@ with tab2:
                             f"Sri_charan_ravva_{clean_company}.pdf"
                         )
 
-                        # Retrieve or fallback title for database storing
                         stored_title = (
                             st.session_state.get("selected_title")
                             or "Target Role"
                         )
                         job_id = f"{clean_company}_{re.sub(r'[^a-zA-Z0-9]', '_', stored_title.lower())}"
 
-                        # Save record and upload PDF to Supabase
                         save_success = save_application_supabase(
                             job_id=job_id,
                             company=company_name or "Target Company",
