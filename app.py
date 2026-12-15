@@ -1071,10 +1071,12 @@ def tailor_resume(resume_text, job_description):
 
 def create_pdf(data):
     """Compiles JSON data structure into formatted PDF file."""
-    linkedin_raw = data["contact"].get("linkedin", "www.linkedin.com/in/charanravva")
+    linkedin_raw = str(data.get("contact", {}).get("linkedin", "")).strip()
+    if "linkedin.com/" not in linkedin_raw.lower():
+        linkedin_raw = "www.linkedin.com/in/charanravva"
     linkedin_url = (
-        linkedin_raw if linkedin_raw.startswith("http") else f"https://{linkedin_raw}"
-    )
+      linkedin_raw if linkedin_raw.startswith("http") else f"https://{linkedin_raw}"
+  )
     linkedin_html = f'<a href="{linkedin_url}">{linkedin_raw}</a>'
 
     skills_html = ""
