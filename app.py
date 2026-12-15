@@ -1,4 +1,3 @@
-
 """
 AI Resume Tailor & Job Tracker - single file.
 Run with:  streamlit run app.py
@@ -936,12 +935,17 @@ def prepare_dashboard_df(raw_df: pd.DataFrame) -> pd.DataFrame:
         if col not in df.columns:
             df[col] = None
 
-    df["created_at"] = pd.to_datetime(df["created_at"], utc=True, errors="coerce").dt.tz_convert(LOCAL_TZ)
-    df["applied_at"] = pd.to_datetime(df["applied_at"], utc=True, errors="coerce").dt.tz_convert(LOCAL_TZ)
+    df["created_at"] = pd.to_datetime(df["created_at"], utc=True, errors="coerce", format="ISO8601").dt.tz_convert(LOCAL_TZ)
+    df["applied_at"] = pd.to_datetime(df["applied_at"], utc=True, errors="coerce", format="ISO8601").dt.tz_convert(LOCAL_TZ)
+
+    # pandas 3 keeps datetime resolutions (s/ms/us/ns) and refuses to mix them,
+    # so force both columns to the same unit before combining.
+    df["created_at"] = df["created_at"].dt.as_unit("ns")
+    df["applied_at"] = df["applied_at"].dt.as_unit("ns")
 
     # Older rows marked Applied before applied_at existed: fall back to created_at.
     mask = df["status"].isin(APPLIED_STATUSES) & df["applied_at"].isna()
-    df.loc[mask, "applied_at"] = df.loc[mask, "created_at"]
+    df["applied_at"] = df["applied_at"].where(~mask, df["created_at"])
 
     df["created_day"] = df["created_at"].dt.tz_localize(None).dt.normalize()
     df["applied_day"] = df["applied_at"].dt.tz_localize(None).dt.normalize()
