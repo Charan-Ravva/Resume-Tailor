@@ -15,58 +15,15 @@ from google.genai import types
 from supabase import Client, create_client
 from xhtml2pdf import pisa
 
-# Safe import for jobspy
-try:
-    from jobspy import scrape_jobs
-
-    JOBSPY_AVAILABLE = True
-except ImportError:
-    JOBSPY_AVAILABLE = False
-
-# Safe import for DuckDuckGo search fallback
+# DuckDuckGo fallback import handling
 try:
     from ddgs import DDGS
 except ImportError:
-    try:
-        from duckduckgo_search import DDGS
-    except ImportError:
-        DDGS = None
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+    from duckduckgo_search import DDGS
 
 # --- CONFIGURATION ---
 GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY", "")
-
-# JSON mode requires the v1beta API version
-client = genai.Client(
-    api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(api_version="v1beta"),
-)
-
-LOCAL_TZ = "America/New_York"
-STATUSES = ["Tailored", "Applied", "Interviewing", "Offer", "Rejected"]
-# Anything past "Tailored" means you actually submitted it
-APPLIED_STATUSES = ["Applied", "Interviewing", "Offer", "Rejected"]
-
-ATS_SITES = {
-    "Greenhouse": ["boards.greenhouse.io", "job-boards.greenhouse.io"],
-    "Lever": ["jobs.lever.co"],
-    "Ashby": ["jobs.ashbyhq.com"],
-    "Workday": ["myworkdayjobs.com"],
-}
-
-PLATFORM_PRIORITY = {
-    "Greenhouse": 1,
-    "Lever": 2,
-    "Ashby": 3,
-    "Workday": 4,
-    "Career Portal": 5,
-    "indeed": 6,
-    "zip_recruiter": 7,
-    "glassdoor": 8,
-    "linkedin": 9,
-}
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 # --- SUPABASE CONFIGURATION ---
 SUPABASE_URL = st.secrets.get("SUPABASE_URL", "")
@@ -74,7 +31,7 @@ SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", "")
 
 
 @st.cache_resource
-def get_supabase_client() -> Client | None:
+def get_supabase_client() -> Client:
     """Initializes and caches the Supabase client connection."""
     if not SUPABASE_URL or not SUPABASE_KEY:
         return None
@@ -85,33 +42,6 @@ supabase_client = get_supabase_client()
 
 
 # --- SUPABASE DATABASE & STORAGE HELPERS ---
-@st.cache_data(ttl=60)
-def fetch_all_applications_supabase():
-    """Fetches all applications from Supabase in batches to bypass the 1,000-row limit."""
-    if not supabase_client:
-        return pd.DataFrame()
-
-    all_rows = []
-    page_size = 1000
-    start = 0
-
-    while True:
-        res = (
-            supabase_client.table("applications")
-            .select("*")
-            .order("created_at", desc=True)
-            .range(start, start + page_size - 1)
-            .execute()
-        )
-        batch = res.data or []
-        all_rows.extend(batch)
-        if len(batch) < page_size:
-            break
-        start += page_size
-
-    return pd.DataFrame(all_rows) if all_rows else pd.DataFrame()
-
-
 def save_application_supabase(
     job_id,
     company,
@@ -123,8 +53,7 @@ def save_application_supabase(
     notes,
     pdf_bytes,
 ):
-    """Saves record + PDF. Re-tailoring an existing job no longer resets
-    its status/notes back to 'Tailored'."""
+    """Saves application record to Supabase Postgres and uploads PDF to Storage."""
     if not supabase_client:
         return False
 
@@ -140,36 +69,34 @@ def save_application_supabase(
     except Exception as e:
         st.warning(f"Note on PDF Storage upload: {e}")
 
-    # 2. Insert new record, or refresh an existing one without touching status/notes
-    existing = (
-        supabase_client.table("applications")
-        .select("job_id")
-        .eq("job_id", job_id)
-        .execute()
-        .data
-    )
+    # 2. Insert/Upsert record in 'applications' table
+    data = {
+        "job_id": job_id,
+        "company": company,
+        "title": title,
+        "location": location,
+        "job_url": job_url,
+        "ats_score": str(ats_score),
+        "status": status,
+        "notes": notes,
+        "pdf_path": pdf_filename,
+    }
 
-    if existing:
-        supabase_client.table("applications").update({
-            "ats_score": str(ats_score),
-            "pdf_path": pdf_filename,
-            "job_url": job_url,
-        }).eq("job_id", job_id).execute()
-    else:
-        supabase_client.table("applications").insert({
-            "job_id": job_id,
-            "company": company,
-            "title": title,
-            "location": location,
-            "job_url": job_url,
-            "ats_score": str(ats_score),
-            "status": status,
-            "notes": notes,
-            "pdf_path": pdf_filename,
-        }).execute()
-
-    fetch_all_applications_supabase.clear()
+    supabase_client.table("applications").upsert(data).execute()
     return True
+
+
+def fetch_all_applications_supabase():
+    """Fetches all applications from Supabase ordered by date created."""
+    if not supabase_client:
+        return pd.DataFrame()
+    res = (
+        supabase_client.table("applications")
+        .select("*")
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return pd.DataFrame(res.data) if res.data else pd.DataFrame()
 
 
 def download_pdf_from_supabase(pdf_filename):
@@ -183,40 +110,13 @@ def download_pdf_from_supabase(pdf_filename):
         return None
 
 
-def update_application_status_supabase(job_id, status, notes=None):
-    """Updates status (and optionally notes). Stamps applied_at the first
-    time a job leaves 'Tailored'; clears it if moved back to 'Tailored'."""
+def update_application_status_supabase(job_id, status, notes):
+    """Updates status and notes for a specific job application."""
     if not supabase_client:
         return
-
-    payload = {"status": status}
-    if notes is not None:
-        payload["notes"] = notes
-
-    try:
-        if status == "Tailored":
-            payload["applied_at"] = None
-        else:
-            row = (
-                supabase_client.table("applications")
-                .select("applied_at")
-                .eq("job_id", job_id)
-                .execute()
-                .data
-            )
-            if row and not row[0].get("applied_at"):
-                payload["applied_at"] = datetime.now(timezone.utc).isoformat()
-        supabase_client.table("applications").update(payload).eq(
-            "job_id", job_id
-        ).execute()
-    except Exception:
-        # applied_at column not created yet: fall back gracefully
-        payload.pop("applied_at", None)
-        supabase_client.table("applications").update(payload).eq(
-            "job_id", job_id
-        ).execute()
-
-    fetch_all_applications_supabase.clear()
+    supabase_client.table("applications").update(
+        {"status": status, "notes": notes}
+    ).eq("job_id", job_id).execute()
 
 
 def delete_application_supabase(job_id, pdf_filename):
@@ -231,36 +131,48 @@ def delete_application_supabase(job_id, pdf_filename):
             supabase_client.storage.from_("resumes").remove([pdf_filename])
         except Exception:
             pass
-    fetch_all_applications_supabase.clear()
-
-
-def prepare_dashboard_df(df):
-    """Adds timezone-aware + day-level columns used by the dashboard."""
-    df = df.copy()
-    df["created_at"] = pd.to_datetime(
-        df["created_at"], utc=True, errors="coerce"
-    ).dt.tz_convert(LOCAL_TZ)
-
-    if "applied_at" not in df.columns:
-        df["applied_at"] = pd.NaT
-    df["applied_at"] = pd.to_datetime(
-        df["applied_at"], utc=True, errors="coerce"
-    ).dt.tz_convert(LOCAL_TZ)
-
-    # Legacy rows (no applied_at yet): fall back to created_at
-    legacy = df["status"].isin(APPLIED_STATUSES) & df["applied_at"].isna()
-    df.loc[legacy, "applied_at"] = df.loc[legacy, "created_at"]
-
-    df["created_day"] = df["created_at"].dt.normalize().dt.tz_localize(None)
-    df["applied_day"] = df["applied_at"].dt.normalize().dt.tz_localize(None)
-    df["ats_num"] = pd.to_numeric(
-        df["ats_score"].astype(str).str.rstrip("%"), errors="coerce"
-    )
-    df["notes"] = df["notes"].fillna("") if "notes" in df.columns else ""
-    return df
 
 
 # --- SEARCH & DEDUPLICATION HELPERS ---
+def search_direct_ats(job_title, location="United States", max_results=20):
+    """Searches direct career portals (Greenhouse, Lever, Ashby, Workday) using DuckDuckGo."""
+    ats_query = f'("{job_title}") ("{location}") (site:boards.greenhouse.io OR site:jobs.lever.co OR site:jobs.ashbyhq.com OR site:myworkdayjobs.com)'
+
+    jobs = []
+    try:
+        with DDGS() as ddgs:
+            results = list(ddgs.text(ats_query, max_results=max_results))
+            for item in results:
+                url = item.get("href", "")
+                platform = "Career Portal"
+                if "greenhouse.io" in url:
+                    platform = "Greenhouse"
+                elif "lever.co" in url:
+                    platform = "Lever"
+                elif "ashbyhq.com" in url:
+                    platform = "Ashby"
+                elif "myworkdayjobs.com" in url:
+                    platform = "Workday"
+
+                jobs.append({
+                    "site": platform,
+                    "title": item.get("title", "").split(" - ")[0],
+                    "company": (
+                        item.get("title", "").split(" - ")[-1]
+                        if " - " in item.get("title", "")
+                        else "Direct Employer"
+                    ),
+                    "location": location,
+                    "job_url": url,
+                    "description": item.get("body", ""),
+                    "date_posted": "Recent",
+                })
+    except Exception as e:
+        st.warning(f"Note on direct portal search: {e}")
+
+    return pd.DataFrame(jobs)
+
+
 def normalize_text(text):
     """Normalizes strings for duplicate matching."""
     if not isinstance(text, str):
@@ -268,145 +180,8 @@ def normalize_text(text):
     return re.sub(r"[^a-zA-Z0-9]", "", text.lower())
 
 
-def parse_csv_terms(raw_text: str, fallback: list[str]) -> list[str]:
-    """Splits comma-separated input into clean non-empty terms."""
-    if not raw_text or not raw_text.strip():
-        return fallback
-    items = [part.strip() for part in raw_text.split(",") if part.strip()]
-    return items or fallback
-
-
-def scrape_jobspy_multi(
-    queries: list[str],
-    locations: list[str],
-    boards: list[str],
-    hours_old: int,
-    results_per_query: int = 25,
-    fetch_li_desc: bool = False,
-    pause_seconds: float = 1.2,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Runs JobSpy across multiple queries and locations with version-safe kwargs."""
-    frames = []
-    notes = []
-
-    if not JOBSPY_AVAILABLE:
-        return pd.DataFrame(), ["python-jobspy is not installed."]
-    if not boards:
-        return pd.DataFrame(), notes
-
-    sig = inspect.signature(scrape_jobs)
-    has_hours_old = "hours_old" in sig.parameters
-    has_li_desc = "linkedin_fetch_description" in sig.parameters
-    has_country_indeed = "country_indeed" in sig.parameters
-
-    for q in queries:
-        for loc in locations:
-            try:
-                jobspy_args = {
-                    "site_name": boards,
-                    "search_term": q,
-                    "location": loc,
-                    "results_wanted": results_per_query,
-                }
-                if has_country_indeed:
-                    jobspy_args["country_indeed"] = "USA"
-                if has_hours_old:
-                    jobspy_args["hours_old"] = hours_old
-                if has_li_desc:
-                    jobspy_args["linkedin_fetch_description"] = fetch_li_desc
-
-                df = scrape_jobs(**jobspy_args)
-                if isinstance(df, pd.DataFrame) and not df.empty:
-                    df = df.copy()
-                    df["query_used"] = q
-                    frames.append(df)
-            except Exception as exc:
-                msg = f"JobSpy ({q} @ {loc}): {exc}"
-                logger.warning(msg)
-                notes.append(msg)
-            time.sleep(pause_seconds)
-
-    if not frames:
-        return pd.DataFrame(), notes
-
-    return pd.concat(frames, ignore_index=True), notes
-
-
-def search_direct_ats_expanded(
-    queries: list[str],
-    locations: list[str],
-    max_per_query: int = 20,
-    pause_seconds: float = 1.0,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Searches direct career portals (Greenhouse, Lever, Ashby, Workday) via DDGS
-    and keeps only URLs matching known ATS domains."""
-    if DDGS is None:
-        return pd.DataFrame(), ["DDGS package is not available."]
-
-    allowed_domains = [d for domains in ATS_SITES.values() for d in domains]
-    jobs = []
-    notes = []
-
-    try:
-        with DDGS() as ddgs:
-            for q in queries:
-                for loc in locations:
-                    ats_query = (
-                        f'("{q}") ("{loc}") '
-                        f"(site:boards.greenhouse.io OR site:job-boards.greenhouse.io "
-                        f"OR site:jobs.lever.co OR site:jobs.ashbyhq.com OR site:myworkdayjobs.com)"
-                    )
-                    try:
-                        results = list(
-                            ddgs.text(ats_query, max_results=max_per_query)
-                        )
-                    except Exception as exc:
-                        msg = f"Direct ATS ({q} @ {loc}): {exc}"
-                        logger.warning(msg)
-                        notes.append(msg)
-                        continue
-
-                    for item in results:
-                        url = item.get("href", "") or ""
-                        if not any(dom in url for dom in allowed_domains):
-                            continue
-
-                        platform = "Career Portal"
-                        for plat_name, dom_list in ATS_SITES.items():
-                            if any(d in url for d in dom_list):
-                                platform = plat_name
-                                break
-
-                        raw_title = item.get("title", "") or ""
-                        title = raw_title.split(" - ")[0].strip()
-                        company = (
-                            raw_title.split(" - ")[-1].strip()
-                            if " - " in raw_title
-                            else "Direct Employer"
-                        )
-
-                        jobs.append({
-                            "site": platform,
-                            "title": title,
-                            "company": company,
-                            "location": loc,
-                            "job_url": url,
-                            "description": item.get("body", "") or "",
-                            "date_posted": "Recent",
-                            "query_used": q,
-                        })
-
-                    time.sleep(pause_seconds)
-    except Exception as exc:
-        msg = f"DDGS session error: {exc}"
-        logger.warning(msg)
-        notes.append(msg)
-
-    return pd.DataFrame(jobs), notes
-
-
 def merge_and_deduplicate_jobs(df_list):
-    """Combines DataFrames and removes duplicate postings based on Company + Title + Location."""
+    """Combines DataFrames and removes duplicate postings based on Company + Title."""
     valid_dfs = [
         df for df in df_list if isinstance(df, pd.DataFrame) and not df.empty
     ]
@@ -415,22 +190,24 @@ def merge_and_deduplicate_jobs(df_list):
 
     combined_df = pd.concat(valid_dfs, ignore_index=True)
 
-    for col in ["company", "title", "location", "job_url", "description"]:
-        if col not in combined_df.columns:
-            combined_df[col] = ""
-        else:
-            combined_df[col] = combined_df[col].fillna("")
-
     combined_df["dedup_key"] = (
         combined_df["company"].apply(normalize_text)
         + "_"
         + combined_df["title"].apply(normalize_text)
-        + "_"
-        + combined_df["location"].apply(normalize_text)
     )
 
+    platform_priority = {
+        "Greenhouse": 1,
+        "Lever": 2,
+        "Ashby": 3,
+        "Workday": 4,
+        "linkedin": 5,
+        "indeed": 6,
+        "zip_recruiter": 7,
+        "glassdoor": 8,
+    }
     combined_df["priority"] = combined_df["site"].map(
-        lambda x: PLATFORM_PRIORITY.get(x, 99)
+        lambda x: platform_priority.get(x, 99)
     )
 
     combined_df = combined_df.sort_values(by="priority")
@@ -453,10 +230,6 @@ if "selected_location" not in st.session_state:
     st.session_state.selected_location = ""
 if "selected_job_url" not in st.session_state:
     st.session_state.selected_job_url = ""
-if "search_debug" not in st.session_state:
-    st.session_state.search_debug = ""
-if "scraper_notes" not in st.session_state:
-    st.session_state.scraper_notes = []
 
 
 # --- RESUME TAILOR HELPERS ---
