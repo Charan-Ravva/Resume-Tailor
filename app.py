@@ -230,6 +230,10 @@ if "selected_location" not in st.session_state:
     st.session_state.selected_location = ""
 if "selected_job_url" not in st.session_state:
     st.session_state.selected_job_url = ""
+if "search_debug" not in st.session_state:
+    st.session_state.search_debug = ""
+if "scraper_notes" not in st.session_state:
+    st.session_state.scraper_notes = []
 
 
 # --- RESUME TAILOR HELPERS ---
