@@ -1012,13 +1012,15 @@ def tailor_resume(resume_text, job_description):
     STEP 3:
     - DO NOT alter past or current employment job titles inside professional_experience. Only reflect the target position title inside the Professional Summary.
 
-    STEP 4: KEYWORD GAP AUDIT
-    Scan the JD against the master resume across 3 buckets:
-    - Platforms & Tools
-    - Languages & Scripting
-    - Methodologies & Processes
-    - Inject every missing tool and methodology into technical_skills. Reorder so tools mentioned in the JD appear FIRST.
-
+    STEP 4: KEYWORD GAP AUDIT & FULL BASE SKILL PRESERVATION
+- PRESERVE ALL BASE SKILLS: Keep EVERY category, tool, platform, language, and methodology already present in the candidate's base resume. Do NOT drop, omit, or summarize away any existing skill from the base resume, even if it is not mentioned in the JD.
+- ADD MISSING JD SKILLS: Scan the JD against the base resume across:
+  - Platforms & Tools
+  - Languages & Scripting
+  - Methodologies & Processes
+      Add missing JD-relevant tools/skills into the matching category in "technical_skills" without deleting existing skills from the base resume.
+- REORDER WITHIN CATEGORY: Within each category, place skills/tools mentioned in the JD FIRST, followed by the remaining skills from the base resume.
+    
     STEP 5: PROFESSIONAL SUMMARY CUSTOMIZATION
     Rewrite summary (4–5 sentences max) to directly reflect target role title and core responsibilities. Strip out ALL LaTeX symbols.
 
@@ -1137,7 +1139,7 @@ def create_pdf(data):
             padding-bottom: 1px; page-break-after: avoid; -pdf-keep-with-next: true;
         }}
         .summary {{ font-size: 9.5pt; text-align: justify; margin-bottom: 6px; }}
-        .job-block {{ page-break-inside: avoid; margin-bottom: 6px; }}
+        .job-block {{margin-bottom: 6px; }}
     </style>
     </head>
     <body>
